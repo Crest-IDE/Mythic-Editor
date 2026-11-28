@@ -21,7 +21,7 @@ export class ViewGutter {
     this.container.style.width = `${viewport.gutterWidth}px`;
   }
 
-  update(startLineNumber: number, endLineNumber: number, activeLineNumber?: number): void {
+  update(startLineNumber: number, endLineNumber: number, activeLineNumber?: number, textProvider?: (line: number) => string): void {
     const activeLines = new Set<number>();
 
     for (let line = startLineNumber; line <= endLineNumber; line++) {
@@ -34,10 +34,12 @@ export class ViewGutter {
         numEl.style.height = `${this.viewport.lineHeight}px`;
         numEl.style.lineHeight = `${this.viewport.lineHeight}px`;
         numEl.style.top = `${this.viewport.getLineTop(line)}px`;
-        numEl.textContent = line.toString();
+        numEl.textContent = textProvider ? textProvider(line) : line.toString();
 
         this.container.appendChild(numEl);
         this.renderedNumbers.set(line, numEl);
+      } else if (textProvider) {
+        numEl.textContent = textProvider(line);
       }
 
       if (line === activeLineNumber) {

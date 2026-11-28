@@ -9,16 +9,23 @@ import { ITextBuffer } from '../core/buffer/ITextBuffer';
 import { Position } from '../core/model/Position';
 import { Selection } from '../core/model/Selection';
 import { OffsetTransformer } from '../core/model/OffsetTransformer';
+import {
+  LineBreaksComputer,
+  ModelLineProjection,
+  PrefixSumComputer,
+  WrappingIndent,
+  type WordBreakMode
+} from '../core/model';
 import { FontMetrics, IFontMetrics } from './FontMetrics';
 import { Viewport } from './Viewport';
-import { RenderedLinesCollection, ILineTokensProvider } from './RenderedLinesCollection';
+import { RenderedLinesCollection, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
 import { ViewGutter } from './ViewGutter';
 import { ViewCursor } from './ViewCursor';
 import { ViewSelection } from './ViewSelection';
 import { ViewCurrentLineHighlight, LineHighlightMode } from './ViewCurrentLineHighlight';
 import { ViewBracketMatch } from './ViewBracketMatch';
 import { ViewIndentGuides, IGuidesOptions } from './ViewIndentGuides';
-import { BracketMatching, BracketMatch, IInvalidBracket } from '../core/language/BracketMatching';
+import { BracketMatching, type BracketMatch, IInvalidBracket } from '../core/language/BracketMatching';
 import { guessIndentation } from '../core/language/IndentationGuesser';
 import { InputController } from './InputController';
 import { AutoClosingPairs } from './AutoClosingPairs';
@@ -29,6 +36,10 @@ import { LanguageConfigurationRegistry } from '../core/language/LanguageConfigur
 import { OnEnterSupport } from '../core/language/OnEnterSupport';
 import { TouchSelectionController, IEditorTouchHost } from './TouchSelectionController';
 import './editor.css';
+
+export type WordWrapMode = 'off' | 'on' | 'wordWrapColumn' | 'bounded';
+export { WrappingIndent };
+export type { WordBreakMode };
 
 export interface IEditorOptions {
   fontSize?: number;
@@ -43,6 +54,10 @@ export interface IEditorOptions {
   tokensProvider?: ILineTokensProvider;
   renderLineHighlight?: LineHighlightMode;
   matchBrackets?: 'always' | 'near' | 'never' | boolean;
+  wordWrap?: WordWrapMode;
+  wordWrapColumn?: number;
+  wrappingIndent?: WrappingIndent;
+  wordBreak?: WordBreakMode;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -79,10 +94,27 @@ export class EditorView implements IEditorTouchHost {
   private tabSize: number = 4;
   private indentSize: number = 4;
   private offSide: boolean = false;
+  private wordWrap: WordWrapMode = 'off';
+  private wordWrapColumn: number = 80;
+  private wrappingIndent: WrappingIndent = 'same';
+  private wordBreak: WordBreakMode = 'normal';
+  private projections: (ModelLineProjection | null)[] = [];
+  private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer(new Uint32Array([1]));
+
+  private readonly viewLineDataProvider: IViewLineDataProvider = {
+    getLineContent: (line: number) => this.getViewLineContent(line),
+    getLineLength: (line: number) => this.getViewLineLength(line),
+    getLineTokens: (line: number) => this.getViewLineTokens(line),
+    getInvalidBrackets: (line: number) => this.getViewLineInvalidBrackets(line),
+  };
 
   constructor(targetElement: HTMLElement, buffer: ITextBuffer, options: IEditorOptions = {}) {
     this.buffer = buffer;
     this.options = options;
+    this.wordWrap = options.wordWrap ?? 'off';
+    this.wordWrapColumn = options.wordWrapColumn ?? 80;
+    this.wrappingIndent = options.wrappingIndent ?? 'same';
+    this.wordBreak = options.wordBreak ?? 'normal';
 
     const registry = LanguageConfigurationRegistry.getInstance();
     if (options.filename) {
@@ -169,6 +201,7 @@ export class EditorView implements IEditorTouchHost {
     // 6. Initial Layout & Render
     this.maxLineWidth = this.computeMaxLineWidth();
     this.updateInvalidBrackets();
+    this.recomputeWraps();
     this.layout();
     this.render();
   }
@@ -199,6 +232,7 @@ export class EditorView implements IEditorTouchHost {
     this.viewport.scrollLeft = 0;
     this.resolveIndentationOptions();
     this.updateInvalidBrackets();
+    this.recomputeWraps();
     this.layout();
     this.render();
   }
@@ -319,7 +353,278 @@ export class EditorView implements IEditorTouchHost {
       (provider as any).update(this.buffer);
     }
     this.updateInvalidBrackets();
-    this.linesCollection.refresh(this.buffer);
+    this.recomputeWraps();
+    this.linesCollection.refresh(this.viewLineDataProvider);
+  }
+
+  // --- Monaco Word Wrap & Coordinate Translation Subsystem ---
+
+  getWordWrap(): WordWrapMode {
+    return this.wordWrap;
+  }
+
+  setWordWrap(mode: WordWrapMode, column?: number): void {
+    let changed = false;
+    if (this.wordWrap !== mode) {
+      this.wordWrap = mode;
+      changed = true;
+    }
+    if (column !== undefined && this.wordWrapColumn !== column) {
+      this.wordWrapColumn = column;
+      changed = true;
+    }
+    if (changed) {
+      this.recomputeWraps();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.layout();
+      this.render();
+    }
+  }
+
+  computeWrappingColumn(): number {
+    if (this.wordWrap === 'wordWrapColumn') {
+      return Math.max(1, this.wordWrapColumn);
+    }
+    const availableWidth = Math.max(10, this.viewport.width - this.viewport.gutterWidth);
+    const charWidth = this.viewport.charWidth || 8;
+    const computedCol = Math.max(1, Math.floor(availableWidth / charWidth));
+    if (this.wordWrap === 'bounded') {
+      return Math.min(Math.max(1, this.wordWrapColumn), computedCol);
+    }
+    return computedCol;
+  }
+
+  recomputeWraps(): void {
+    const lineCount = this.buffer.getLineCount();
+    if (this.wordWrap === 'off') {
+      this.projections = new Array(lineCount).fill(null);
+      const counts = new Uint32Array(lineCount);
+      counts.fill(1);
+      this.prefixSumComputer = new PrefixSumComputer(counts);
+      return;
+    }
+
+    const wrappingColumn = this.computeWrappingColumn();
+    const counts = new Uint32Array(lineCount);
+    this.projections = new Array(lineCount);
+
+    for (let i = 1; i <= lineCount; i++) {
+      const lineText = this.buffer.getLineContent(i);
+      const breakData = LineBreaksComputer.createLineBreaks(
+        i,
+        lineText,
+        this.tabSize,
+        wrappingColumn,
+        this.wrappingIndent,
+        this.wordBreak
+      );
+      if (breakData) {
+        const proj = new ModelLineProjection(breakData);
+        this.projections[i - 1] = proj;
+        counts[i - 1] = proj.getViewLineCount();
+      } else {
+        this.projections[i - 1] = null;
+        counts[i - 1] = 1;
+      }
+    }
+    this.prefixSumComputer = new PrefixSumComputer(counts);
+  }
+
+  recomputeWrapForLine(lineNumber: number): void {
+    if (this.wordWrap === 'off') {
+      return;
+    }
+    const lineText = this.buffer.getLineContent(lineNumber);
+    const wrappingColumn = this.computeWrappingColumn();
+    const breakData = LineBreaksComputer.createLineBreaks(
+      lineNumber,
+      lineText,
+      this.tabSize,
+      wrappingColumn,
+      this.wrappingIndent,
+      this.wordBreak
+    );
+    let viewLineCount = 1;
+    if (breakData) {
+      const proj = new ModelLineProjection(breakData);
+      this.projections[lineNumber - 1] = proj;
+      viewLineCount = proj.getViewLineCount();
+    } else {
+      this.projections[lineNumber - 1] = null;
+    }
+    this.prefixSumComputer.setValue(lineNumber - 1, viewLineCount);
+  }
+
+  getTotalViewLines(): number {
+    if (this.wordWrap === 'off') {
+      return this.buffer.getLineCount();
+    }
+    return this.prefixSumComputer.getTotalSum();
+  }
+
+  getViewLineLocation(viewLineNumber: number): { modelLineNumber: number; outputLineIndex: number } {
+    if (this.wordWrap === 'off') {
+      const clamped = Math.max(1, Math.min(viewLineNumber, this.buffer.getLineCount()));
+      return { modelLineNumber: clamped, outputLineIndex: 0 };
+    }
+    return this.prefixSumComputer.getLocationAtViewLine(viewLineNumber);
+  }
+
+  getViewLineContent(viewLineNumber: number): string {
+    const loc = this.getViewLineLocation(viewLineNumber);
+    const modelText = this.buffer.getLineContent(loc.modelLineNumber);
+    const proj = this.projections[loc.modelLineNumber - 1];
+    if (!proj || !proj.breakData) {
+      return modelText;
+    }
+    return proj.getViewLineContent(modelText, loc.outputLineIndex);
+  }
+
+  getViewLineLength(viewLineNumber: number): number {
+    return this.getViewLineContent(viewLineNumber).length;
+  }
+
+  getViewLineTokens(viewLineNumber: number): ILineToken[] | undefined {
+    const loc = this.getViewLineLocation(viewLineNumber);
+    const provider = this.linesCollection.getTokensProvider();
+    if (!provider) return undefined;
+
+    const modelTokens = provider.getLineTokens(loc.modelLineNumber);
+    if (!modelTokens || modelTokens.length === 0) return undefined;
+
+    const proj = this.projections[loc.modelLineNumber - 1];
+    if (!proj || !proj.breakData) {
+      return modelTokens;
+    }
+
+    const { startOffset, endOffset } = proj.getOffsets(loc.outputLineIndex);
+    const indentLen = loc.outputLineIndex > 0 ? proj.breakData.wrappedTextIndentLength : 0;
+    const viewTokens: ILineToken[] = [];
+
+    for (const t of modelTokens) {
+      if (t.endIndex <= startOffset || t.startIndex >= endOffset) {
+        continue;
+      }
+      const tokenStart = Math.max(startOffset, t.startIndex);
+      const tokenEnd = Math.min(endOffset, t.endIndex);
+      viewTokens.push({
+        startIndex: indentLen + (tokenStart - startOffset),
+        endIndex: indentLen + (tokenEnd - startOffset),
+        type: t.type
+      });
+    }
+
+    return viewTokens;
+  }
+
+  getViewLineInvalidBrackets(viewLineNumber: number): IInvalidBracket[] | undefined {
+    const loc = this.getViewLineLocation(viewLineNumber);
+    const modelBrackets = this.linesCollection.getInvalidBrackets(loc.modelLineNumber);
+    if (!modelBrackets || modelBrackets.length === 0) return undefined;
+
+    const proj = this.projections[loc.modelLineNumber - 1];
+    if (!proj || !proj.breakData) {
+      return modelBrackets;
+    }
+
+    const { startOffset, endOffset } = proj.getOffsets(loc.outputLineIndex);
+    const indentLen = loc.outputLineIndex > 0 ? proj.breakData.wrappedTextIndentLength : 0;
+    const viewBrackets: IInvalidBracket[] = [];
+
+    for (const b of modelBrackets) {
+      const bStart = b.range.startColumn - 1;
+      const bEnd = b.range.endColumn - 1;
+      if (bEnd <= startOffset || bStart >= endOffset) {
+        continue;
+      }
+      const clampedStart = Math.max(startOffset, bStart);
+      const clampedEnd = Math.min(endOffset, bEnd);
+      viewBrackets.push({
+        ...b,
+        range: {
+          startLineNumber: viewLineNumber,
+          startColumn: indentLen + (clampedStart - startOffset) + 1,
+          endLineNumber: viewLineNumber,
+          endColumn: indentLen + (clampedEnd - startOffset) + 1
+        }
+      });
+    }
+
+    return viewBrackets;
+  }
+
+  convertModelPositionToViewPosition(
+    modelPos: Position,
+    affinity: 'left' | 'right' = 'right'
+  ): Position {
+    if (this.wordWrap === 'off') {
+      return modelPos;
+    }
+    const lineIndex = Math.max(0, Math.min(modelPos.lineNumber - 1, this.buffer.getLineCount() - 1));
+    const proj = this.projections[lineIndex];
+    if (!proj || !proj.breakData) {
+      const viewLineNumber = this.prefixSumComputer.getViewLineNumber(lineIndex + 1, 0);
+      return new Position(viewLineNumber, modelPos.column);
+    }
+    const res = proj.getViewPositionOfModelColumn(modelPos.column, affinity);
+    const viewLineNumber = this.prefixSumComputer.getViewLineNumber(lineIndex + 1, res.outputLineIndex);
+    return new Position(viewLineNumber, res.viewColumn);
+  }
+
+  convertViewPositionToModelPosition(viewPos: Position): Position {
+    if (this.wordWrap === 'off') {
+      const clampedLine = Math.max(1, Math.min(viewPos.lineNumber, this.buffer.getLineCount()));
+      const maxCol = this.buffer.getLineLength(clampedLine) + 1;
+      return new Position(clampedLine, Math.max(1, Math.min(viewPos.column, maxCol)));
+    }
+    const loc = this.getViewLineLocation(viewPos.lineNumber);
+    const proj = this.projections[loc.modelLineNumber - 1];
+    if (!proj || !proj.breakData) {
+      const maxCol = this.buffer.getLineLength(loc.modelLineNumber) + 1;
+      return new Position(loc.modelLineNumber, Math.max(1, Math.min(viewPos.column, maxCol)));
+    }
+    const modelCol = proj.getModelColumnOfViewColumn(loc.outputLineIndex, viewPos.column);
+    return new Position(loc.modelLineNumber, modelCol);
+  }
+
+  convertModelRangeToViewRange(
+    modelRange: Selection | { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }
+  ): Selection {
+    if (this.wordWrap === 'off') {
+      return modelRange instanceof Selection
+        ? modelRange
+        : new Selection(modelRange.startLineNumber, modelRange.startColumn, modelRange.endLineNumber, modelRange.endColumn);
+    }
+    const isEmpty =
+      modelRange.startLineNumber === modelRange.endLineNumber &&
+      modelRange.startColumn === modelRange.endColumn;
+
+    if (isEmpty) {
+      const viewPos = this.convertModelPositionToViewPosition(
+        new Position(modelRange.startLineNumber, modelRange.startColumn),
+        'left'
+      );
+      return new Selection(viewPos.lineNumber, viewPos.column, viewPos.lineNumber, viewPos.column);
+    } else {
+      const start = this.convertModelPositionToViewPosition(
+        new Position(modelRange.startLineNumber, modelRange.startColumn),
+        'right'
+      );
+      const end = this.convertModelPositionToViewPosition(
+        new Position(modelRange.endLineNumber, modelRange.endColumn),
+        'left'
+      );
+      return new Selection(start.lineNumber, start.column, end.lineNumber, end.column);
+    }
+  }
+
+  getViewPosition(pos: Position): Position {
+    return this.convertModelPositionToViewPosition(pos);
+  }
+
+  getModelPosition(viewPos: Position): Position {
+    return this.convertViewPositionToModelPosition(viewPos);
   }
 
   focus(): void {
@@ -378,36 +683,40 @@ export class EditorView implements IEditorTouchHost {
     const x = Math.max(0, clientX - contentRect.left);
     const y = Math.max(0, clientY - contentRect.top);
 
-    const line = this.viewport.getLineNumberAtY(y, this.buffer.getLineCount());
-    const lineLen = this.buffer.getLineLength(line);
-    const lineContent = this.buffer.getLineContent(line);
+    const totalViewLines = this.getTotalViewLines();
+    const viewLine = this.viewport.getLineNumberAtY(y, totalViewLines);
+    const viewLineContent = this.getViewLineContent(viewLine);
+    const viewLineLen = viewLineContent.length;
 
     // Attempt browser DOM caret hit-testing for sub-pixel accuracy on emojis / variable-width chars
     if (typeof document !== 'undefined') {
-      const lineEl = this.linesCollection.getLineElement(line);
+      const lineEl = this.linesCollection.getLineElement(viewLine);
       if (lineEl) {
         if (typeof (document as any).caretPositionFromPoint === 'function') {
           const caret = (document as any).caretPositionFromPoint(clientX, clientY);
           if (caret && caret.offsetNode && lineEl.contains(caret.offsetNode)) {
-            const col = this.linesCollection.getColumnFromNodeOffset(line, caret.offsetNode, caret.offset);
+            const col = this.linesCollection.getColumnFromNodeOffset(viewLine, caret.offsetNode, caret.offset);
             if (col !== null) {
-              return { position: new Position(line, col) };
+              const modelPos = this.convertViewPositionToModelPosition(new Position(viewLine, col));
+              return { position: modelPos };
             }
           }
         } else if (typeof (document as any).caretRangeFromPoint === 'function') {
           const range = (document as any).caretRangeFromPoint(clientX, clientY);
           if (range && range.startContainer && lineEl.contains(range.startContainer)) {
-            const col = this.linesCollection.getColumnFromNodeOffset(line, range.startContainer, range.startOffset);
+            const col = this.linesCollection.getColumnFromNodeOffset(viewLine, range.startContainer, range.startOffset);
             if (col !== null) {
-              return { position: new Position(line, col) };
+              const modelPos = this.convertViewPositionToModelPosition(new Position(viewLine, col));
+              return { position: modelPos };
             }
           }
         }
       }
     }
 
-    const col = this.viewport.getColumnAtX(x, lineLen, lineContent);
-    return { position: new Position(line, col) };
+    const col = this.viewport.getColumnAtX(x, viewLineLen, viewLineContent);
+    const modelPos = this.convertViewPositionToModelPosition(new Position(viewLine, col));
+    return { position: modelPos };
   }
 
   getWordAtPosition(pos: Position): { startColumn: number; endColumn: number; word: string } | null {
@@ -445,11 +754,12 @@ export class EditorView implements IEditorTouchHost {
   }
 
   getScrolledVisiblePosition(pos: Position): { top: number; left: number; height: number } | null {
-    const lineTop = this.viewport.getLineTop(pos.lineNumber);
+    const viewPos = this.convertModelPositionToViewPosition(pos);
+    const lineTop = this.viewport.getLineTop(viewPos.lineNumber);
     const scrolledTop = lineTop - this.viewport.scrollTop;
     const lineHeight = this.viewport.lineHeight;
 
-    const pixelLeft = this.getPixelOffsetForPosition(pos);
+    const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
     const scrolledLeft = this.viewport.gutterWidth + pixelLeft - this.viewport.scrollLeft;
 
     return {
@@ -460,29 +770,48 @@ export class EditorView implements IEditorTouchHost {
   }
 
   getPixelOffsetForPosition(pos: Position): number {
-    const lineContent = this.buffer.getLineContent(pos.lineNumber);
-    const measuredLeft = this.linesCollection.getHorizontalOffset(pos.lineNumber, pos.column);
-    if (measuredLeft !== null && (measuredLeft > 0 || pos.column === 1)) {
+    const viewPos = this.convertModelPositionToViewPosition(pos);
+    return this.getPixelOffsetForViewPosition(viewPos);
+  }
+
+  getPixelOffsetForViewPosition(viewPos: Position): number {
+    const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+    const measuredLeft = this.linesCollection.getHorizontalOffset(viewPos.lineNumber, viewPos.column);
+    if (measuredLeft !== null && (measuredLeft > 0 || viewPos.column === 1)) {
       return measuredLeft;
     }
-    return this.viewport.getColumnLeft(pos.column, lineContent);
+    return this.viewport.getColumnLeft(viewPos.column, viewLineContent);
   }
 
   setSelection(newSelection: Selection): void {
     this.selection = newSelection;
     const pos = newSelection.getPosition();
-    const lineContent = this.buffer.getLineContent(pos.lineNumber);
-    const pixelLeft = this.getPixelOffsetForPosition(pos);
-    this.cursor.updatePosition(pos, lineContent, pixelLeft);
-    this.inputController.updatePosition(pos, lineContent, pixelLeft);
-    this.selectionOverlay.update(newSelection, this.buffer, (line, col) => this.linesCollection.getHorizontalOffset(line, col));
-    const visible = this.viewport.getVisibleLines(this.buffer.getLineCount());
+    const viewPos = this.convertModelPositionToViewPosition(pos);
+    const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+    const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
+
+    this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
+    this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+
+    const viewSelection = this.convertModelRangeToViewRange(newSelection);
+    this.selectionOverlay.update(
+      viewSelection,
+      this.viewLineDataProvider,
+      (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+    );
+
+    const totalViewLines = this.getTotalViewLines();
+    const visible = this.viewport.getVisibleLines(totalViewLines);
     this.gutter.update(
       visible.startLineNumber,
       visible.endLineNumber,
-      this.shouldRenderGutterHighlight() ? pos.lineNumber : undefined
+      this.shouldRenderGutterHighlight() ? viewPos.lineNumber : undefined,
+      (viewLine: number) => {
+        const loc = this.getViewLineLocation(viewLine);
+        return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
+      }
     );
-    this.lineHighlight.update(pos.lineNumber, newSelection.isEmpty(), this.isFocused);
+    this.lineHighlight.update(viewPos.lineNumber, newSelection.isEmpty(), this.isFocused);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
@@ -520,13 +849,26 @@ export class EditorView implements IEditorTouchHost {
         return true;
       case 'HOME': {
         const currentPos = this.selection.getPosition();
-        this.setSelection(new Selection(currentPos.lineNumber, 1, currentPos.lineNumber, 1));
+        if (this.wordWrap !== 'off') {
+          const viewPos = this.convertModelPositionToViewPosition(currentPos, 'right');
+          const startOfViewLine = this.convertViewPositionToModelPosition(new Position(viewPos.lineNumber, 1));
+          this.setSelection(new Selection(startOfViewLine.lineNumber, startOfViewLine.column, startOfViewLine.lineNumber, startOfViewLine.column));
+        } else {
+          this.setSelection(new Selection(currentPos.lineNumber, 1, currentPos.lineNumber, 1));
+        }
         return true;
       }
       case 'END': {
         const currentPos = this.selection.getPosition();
-        const endCol = this.buffer.getLineLength(currentPos.lineNumber) + 1;
-        this.setSelection(new Selection(currentPos.lineNumber, endCol, currentPos.lineNumber, endCol));
+        if (this.wordWrap !== 'off') {
+          const viewPos = this.convertModelPositionToViewPosition(currentPos, 'right');
+          const viewLen = this.getViewLineLength(viewPos.lineNumber);
+          const endOfViewLine = this.convertViewPositionToModelPosition(new Position(viewPos.lineNumber, viewLen + 1));
+          this.setSelection(new Selection(endOfViewLine.lineNumber, endOfViewLine.column, endOfViewLine.lineNumber, endOfViewLine.column));
+        } else {
+          const endCol = this.buffer.getLineLength(currentPos.lineNumber) + 1;
+          this.setSelection(new Selection(currentPos.lineNumber, endCol, currentPos.lineNumber, endCol));
+        }
         return true;
       }
       case 'PGUP': {
@@ -557,7 +899,8 @@ export class EditorView implements IEditorTouchHost {
     const lineLen = this.buffer.getLineLength(clampedLine);
     const clampedCol = Math.max(1, Math.min(column, lineLen + 1));
 
-    const lineTop = (clampedLine - 1) * this.viewport.lineHeight;
+    const viewPos = this.convertModelPositionToViewPosition(new Position(clampedLine, clampedCol));
+    const lineTop = (viewPos.lineNumber - 1) * this.viewport.lineHeight;
     let targetScrollTop = lineTop;
     if (center) {
       targetScrollTop = Math.max(0, lineTop - Math.floor(this.viewport.height / 2));
@@ -586,6 +929,18 @@ export class EditorView implements IEditorTouchHost {
     if (newOptions.guides !== undefined) {
       this.indentGuides.setOptions(newOptions.guides);
     }
+    if (newOptions.wordWrap !== undefined) {
+      this.wordWrap = newOptions.wordWrap;
+    }
+    if (newOptions.wordWrapColumn !== undefined) {
+      this.wordWrapColumn = newOptions.wordWrapColumn;
+    }
+    if (newOptions.wrappingIndent !== undefined) {
+      this.wrappingIndent = newOptions.wrappingIndent;
+    }
+    if (newOptions.wordBreak !== undefined) {
+      this.wordBreak = newOptions.wordBreak;
+    }
     if (
       newOptions.tabSize !== undefined ||
       newOptions.indentSize !== undefined ||
@@ -594,6 +949,19 @@ export class EditorView implements IEditorTouchHost {
       this.resolveIndentationOptions();
       this.maxLineWidth = this.computeMaxLineWidth();
       this.updateCanvasHeight();
+    }
+    if (
+      newOptions.wordWrap !== undefined ||
+      newOptions.wordWrapColumn !== undefined ||
+      newOptions.wrappingIndent !== undefined ||
+      newOptions.wordBreak !== undefined
+    ) {
+      this.recomputeWraps();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.layout();
+      this.render();
+      return;
     }
     if (newOptions.fontFamily || newOptions.fontSize || newOptions.lineHeight) {
       this.metrics = FontMetrics.measure(
@@ -605,14 +973,16 @@ export class EditorView implements IEditorTouchHost {
       this.viewport.charWidth = this.metrics.charWidth;
       this.viewport.spaceWidth = this.metrics.spaceWidth;
       this.rootElement.style.fontSize = `${this.metrics.fontSize}px`;
+      this.recomputeWraps();
       this.layout();
-      this.linesCollection.refresh(this.buffer);
+      this.linesCollection.refresh(this.viewLineDataProvider);
       this.render();
       const pos = this.selection.getPosition();
-      const lineContent = this.buffer.getLineContent(pos.lineNumber);
-      const pixelLeft = this.getPixelOffsetForPosition(pos);
-      this.cursor.updatePosition(pos, lineContent, pixelLeft);
-      this.inputController.updatePosition(pos, lineContent, pixelLeft);
+      const viewPos = this.convertModelPositionToViewPosition(pos);
+      const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+      const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
+      this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
+      this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
       return;
     }
     if (
@@ -629,7 +999,16 @@ export class EditorView implements IEditorTouchHost {
     const rect = this.rootElement.getBoundingClientRect();
     const width = rect.width || this.rootElement.clientWidth || 800;
     const height = rect.height || this.rootElement.clientHeight || 600;
+    const oldWrappingCol = this.computeWrappingColumn();
     this.viewport.setDimensions(width, height);
+    if (this.wordWrap === 'on' || this.wordWrap === 'bounded') {
+      const newWrappingCol = this.computeWrappingColumn();
+      if (newWrappingCol !== oldWrappingCol) {
+        this.recomputeWraps();
+        this.linesCollection.flush();
+        this.gutter.flush();
+      }
+    }
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
   }
@@ -647,57 +1026,75 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private updateCanvasHeight(): void {
-    const totalLines = this.buffer.getLineCount();
-    const totalHeight = this.viewport.getTotalHeight(totalLines);
+    const totalViewLines = this.getTotalViewLines();
+    const totalHeight = this.viewport.getTotalHeight(totalViewLines);
     this.canvas.style.minHeight = '100%';
     this.canvas.style.height = `${totalHeight}px`;
 
-    const newGutterWidth = this.viewport.computeGutterWidth(totalLines);
+    const newGutterWidth = this.viewport.computeGutterWidth(this.buffer.getLineCount());
     if (newGutterWidth !== this.viewport.gutterWidth) {
       this.viewport.gutterWidth = newGutterWidth;
       this.gutter.container.style.width = `${newGutterWidth}px`;
       this.linesContent.style.left = `${newGutterWidth}px`;
     }
 
-    const totalWidth = Math.max(
-      this.viewport.viewportWidth,
-      this.viewport.gutterWidth + this.maxLineWidth + 100
-    );
+    const totalWidth = this.wordWrap === 'on'
+      ? this.viewport.viewportWidth
+      : Math.max(
+          this.viewport.viewportWidth,
+          this.viewport.gutterWidth + this.maxLineWidth + 100
+        );
     this.canvas.style.minWidth = '100%';
     this.canvas.style.width = `${totalWidth}px`;
   }
 
   render(): void {
-    const totalLines = this.buffer.getLineCount();
-    const visible = this.viewport.getVisibleLines(totalLines);
+    const totalViewLines = this.getTotalViewLines();
+    const visible = this.viewport.getVisibleLines(totalViewLines);
 
     // Track dynamic max line width from visible lines (mirroring Monaco viewLines._ensureMaxLineWidth)
-    let widthChanged = false;
-    for (let i = visible.startLineNumber; i <= visible.endLineNumber; i++) {
-      const lineContent = this.buffer.getLineContent(i);
-      const lineWidth = this.viewport.getColumnLeft(lineContent.length + 1, lineContent);
-      if (lineWidth > this.maxLineWidth) {
-        this.maxLineWidth = lineWidth;
-        widthChanged = true;
+    if (this.wordWrap === 'off') {
+      let widthChanged = false;
+      for (let i = visible.startLineNumber; i <= visible.endLineNumber; i++) {
+        const lineContent = this.buffer.getLineContent(i);
+        const lineWidth = this.viewport.getColumnLeft(lineContent.length + 1, lineContent);
+        if (lineWidth > this.maxLineWidth) {
+          this.maxLineWidth = lineWidth;
+          widthChanged = true;
+        }
+      }
+      if (widthChanged) {
+        this.updateCanvasHeight();
       }
     }
-    if (widthChanged) {
-      this.updateCanvasHeight();
-    }
 
-    this.linesCollection.update(visible.startLineNumber, visible.endLineNumber, this.buffer);
+    this.linesCollection.update(visible.startLineNumber, visible.endLineNumber, this.viewLineDataProvider);
+
+    const pos = this.selection.getPosition();
+    const viewPos = this.convertModelPositionToViewPosition(pos);
+    const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+    const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
+
     this.gutter.update(
       visible.startLineNumber,
       visible.endLineNumber,
-      this.shouldRenderGutterHighlight() ? this.selection.positionLineNumber : undefined
+      this.shouldRenderGutterHighlight() ? viewPos.lineNumber : undefined,
+      (viewLine: number) => {
+        const loc = this.getViewLineLocation(viewLine);
+        return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
+      }
     );
-    this.selectionOverlay.update(this.selection, this.buffer, (line, col) => this.linesCollection.getHorizontalOffset(line, col));
-    const pos = this.selection.getPosition();
-    const lineContent = this.buffer.getLineContent(pos.lineNumber);
-    const pixelLeft = this.getPixelOffsetForPosition(pos);
-    this.cursor.updatePosition(pos, lineContent, pixelLeft);
-    this.inputController.updatePosition(pos, lineContent, pixelLeft);
-    this.lineHighlight.update(pos.lineNumber, this.selection.isEmpty(), this.isFocused);
+
+    const viewSelection = this.convertModelRangeToViewRange(this.selection);
+    this.selectionOverlay.update(
+      viewSelection,
+      this.viewLineDataProvider,
+      (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+    );
+
+    this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
+    this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+    this.lineHighlight.update(viewPos.lineNumber, this.selection.isEmpty(), this.isFocused);
     this.lineHighlight.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
@@ -919,12 +1316,27 @@ export class EditorView implements IEditorTouchHost {
     }
 
     const match = this.matchBracket();
+    if (!match) {
+      this.bracketMatch.clear();
+      return;
+    }
 
-    this.bracketMatch.update(
-      match,
-      this.buffer,
-      (line, col) => this.linesCollection.getHorizontalOffset(line, col)
-    );
+    if (this.wordWrap !== 'off') {
+      const viewOpen = this.convertModelRangeToViewRange(match.open);
+      const viewClose = this.convertModelRangeToViewRange(match.close);
+      const viewMatch: BracketMatch = { open: viewOpen, close: viewClose };
+      this.bracketMatch.update(
+        viewMatch,
+        this.viewLineDataProvider as any,
+        (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+      );
+    } else {
+      this.bracketMatch.update(
+        match,
+        this.buffer,
+        (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+      );
+    }
   }
 
   // --- Public Undo / Redo API (Monaco Port) ---
@@ -1216,7 +1628,17 @@ export class EditorView implements IEditorTouchHost {
         }
         break;
       case 'up':
-        if (nextLine > 1) {
+        if (this.wordWrap !== 'off') {
+          const viewPos = this.convertModelPositionToViewPosition(cur, 'right');
+          if (viewPos.lineNumber > 1) {
+            const targetViewLine = viewPos.lineNumber - 1;
+            const targetModelPos = this.convertViewPositionToModelPosition(
+              new Position(targetViewLine, viewPos.column)
+            );
+            nextLine = targetModelPos.lineNumber;
+            nextCol = targetModelPos.column;
+          }
+        } else if (nextLine > 1) {
           const curLineContent = this.buffer.getLineContent(nextLine);
           const currentVisibleCol = CursorColumns.visibleColumnFromColumn(curLineContent, cur.column);
           nextLine--;
@@ -1225,7 +1647,18 @@ export class EditorView implements IEditorTouchHost {
         }
         break;
       case 'down':
-        if (nextLine < this.buffer.getLineCount()) {
+        if (this.wordWrap !== 'off') {
+          const viewPos = this.convertModelPositionToViewPosition(cur, 'right');
+          const totalViewLines = this.getTotalViewLines();
+          if (viewPos.lineNumber < totalViewLines) {
+            const targetViewLine = viewPos.lineNumber + 1;
+            const targetModelPos = this.convertViewPositionToModelPosition(
+              new Position(targetViewLine, viewPos.column)
+            );
+            nextLine = targetModelPos.lineNumber;
+            nextCol = targetModelPos.column;
+          }
+        } else if (nextLine < this.buffer.getLineCount()) {
           const curLineContent = this.buffer.getLineContent(nextLine);
           const currentVisibleCol = CursorColumns.visibleColumnFromColumn(curLineContent, cur.column);
           nextLine++;

@@ -23,6 +23,13 @@ export interface ILineTokensProvider {
   getLineTokens(lineNumber: number): ILineToken[] | undefined;
 }
 
+export interface IViewLineDataProvider {
+  getLineContent(lineNumber: number): string;
+  getLineLength?(lineNumber: number): number;
+  getLineTokens?(lineNumber: number): ILineToken[] | undefined;
+  getInvalidBrackets?(lineNumber: number): IInvalidBracket[] | undefined;
+}
+
 export class RenderedLinesCollection {
   private readonly container: HTMLElement;
   private readonly viewport: Viewport;
@@ -107,7 +114,7 @@ export class RenderedLinesCollection {
   update(
     startLineNumber: number,
     endLineNumber: number,
-    buffer: ITextBuffer,
+    buffer: ITextBuffer | IViewLineDataProvider,
     tokensProvider?: ILineTokensProvider
   ): void {
     const provider = tokensProvider ?? this.tokensProvider;
@@ -144,7 +151,7 @@ export class RenderedLinesCollection {
   /**
    * Force refresh all currently rendered line contents.
    */
-  refresh(buffer: ITextBuffer, tokensProvider?: ILineTokensProvider): void {
+  refresh(buffer: ITextBuffer | IViewLineDataProvider, tokensProvider?: ILineTokensProvider): void {
     const provider = tokensProvider ?? this.tokensProvider;
     for (const [line, el] of this.renderedMap.entries()) {
       el.style.top = `${this.viewport.getLineTop(line)}px`;
@@ -155,7 +162,7 @@ export class RenderedLinesCollection {
   /**
    * Refresh a single line's rendering (useful when Tree-sitter finishes an incremental update).
    */
-  refreshLine(line: number, buffer: ITextBuffer, tokensProvider?: ILineTokensProvider): void {
+  refreshLine(line: number, buffer: ITextBuffer | IViewLineDataProvider, tokensProvider?: ILineTokensProvider): void {
     const lineEl = this.renderedMap.get(line);
     if (lineEl) {
       const provider = tokensProvider ?? this.tokensProvider;
@@ -183,7 +190,7 @@ export class RenderedLinesCollection {
   private renderLineContent(
     lineEl: HTMLElement,
     line: number,
-    buffer: ITextBuffer,
+    buffer: ITextBuffer | IViewLineDataProvider,
     provider: ILineTokensProvider | null
   ): void {
     const text = buffer.getLineContent(line);
@@ -194,8 +201,13 @@ export class RenderedLinesCollection {
       return;
     }
 
-    const tokens = provider ? provider.getLineTokens(line) : undefined;
-    const invalidBrackets = this.invalidBracketsMap.get(line);
+    const tokens = ('getLineTokens' in buffer && typeof (buffer as IViewLineDataProvider).getLineTokens === 'function')
+      ? (buffer as IViewLineDataProvider).getLineTokens!(line)
+      : (provider ? provider.getLineTokens(line) : undefined);
+
+    const invalidBrackets = ('getInvalidBrackets' in buffer && typeof (buffer as IViewLineDataProvider).getInvalidBrackets === 'function')
+      ? (buffer as IViewLineDataProvider).getInvalidBrackets!(line)
+      : this.invalidBracketsMap.get(line);
 
     // Fast path: no tokens and no invalid brackets for this line, render plain text directly
     if ((!tokens || tokens.length === 0) && (!invalidBrackets || invalidBrackets.length === 0)) {

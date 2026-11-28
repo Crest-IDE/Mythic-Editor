@@ -11,6 +11,11 @@ import { ITextBuffer } from '../core/buffer/ITextBuffer';
 import { Selection } from '../core/model/Selection';
 import { Viewport } from './Viewport';
 
+export interface IViewLineInfoProvider {
+  getLineLength?(lineNumber: number): number;
+  getLineContent(lineNumber: number): string;
+}
+
 export class ViewSelection {
   readonly container: HTMLElement;
   private readonly viewport: Viewport;
@@ -24,7 +29,7 @@ export class ViewSelection {
 
   update(
     selection: Selection,
-    buffer: ITextBuffer,
+    buffer: ITextBuffer | IViewLineInfoProvider,
     offsetProvider?: (lineNumber: number, column: number) => number | null
   ): void {
     this.clear();
@@ -37,11 +42,12 @@ export class ViewSelection {
     const endLine = selection.endLineNumber;
 
     for (let line = startLine; line <= endLine; line++) {
-      const lineLen = buffer.getLineLength(line);
+      const lineContent = buffer.getLineContent(line);
+      const lineLen = typeof (buffer as any).getLineLength === 'function'
+        ? (buffer as any).getLineLength(line)
+        : lineContent.length;
       let left = 0;
       let width = 0;
-
-      const lineContent = buffer.getLineContent(line);
       const getOffset = (col: number) => {
         const measured = offsetProvider?.(line, col);
         if (measured !== null && measured !== undefined && (measured > 0 || col === 1)) {

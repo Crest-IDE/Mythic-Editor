@@ -9,3 +9,6 @@ export * from './OffsetTransformer';
 export * from './TextChange';
 export * from './EditStack';
 export * from './CursorColumns';
+export * from './LineBreaksComputer';
+export * from './ModelLineProjection';
+export * from './PrefixSumComputer';
