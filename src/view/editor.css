@@ -59,6 +59,28 @@
   -webkit-overflow-scrolling: touch;
 }
 
+/* Word Wrap enforcement (VS Code / Monaco behavior: completely lock horizontal scroll when active) */
+.mythic-editor.word-wrap .mythic-scroll-container {
+  overflow-x: hidden !important;
+}
+
+.mythic-editor.word-wrap .mythic-canvas {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.mythic-editor.word-wrap .mythic-lines-content {
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.mythic-editor.word-wrap .mythic-view-line {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .mythic-canvas {
   position: relative;
   width: 100%;

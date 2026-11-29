@@ -363,6 +363,10 @@ export class EditorView implements IEditorTouchHost {
     return this.wordWrap;
   }
 
+  isViewportWrapping(): boolean {
+    return this.wordWrap === 'on' || this.wordWrap === 'bounded';
+  }
+
   setWordWrap(mode: WordWrapMode, column?: number): void {
     let changed = false;
     if (this.wordWrap !== mode) {
@@ -374,6 +378,10 @@ export class EditorView implements IEditorTouchHost {
       changed = true;
     }
     if (changed) {
+      if (this.isViewportWrapping()) {
+        this.scrollContainer.scrollLeft = 0;
+        this.viewport.scrollLeft = 0;
+      }
       this.recomputeWraps();
       this.linesCollection.flush();
       this.gutter.flush();
@@ -386,7 +394,8 @@ export class EditorView implements IEditorTouchHost {
     if (this.wordWrap === 'wordWrapColumn') {
       return Math.max(1, this.wordWrapColumn);
     }
-    const availableWidth = Math.max(10, this.viewport.width - this.viewport.gutterWidth);
+    // Leave buffer for gutter, vertical scrollbar (14px) and right margin (2px) - matching Monaco layoutInfo
+    const availableWidth = Math.max(10, this.viewport.width - this.viewport.gutterWidth - 16);
     const charWidth = this.viewport.charWidth || 8;
     const computedCol = Math.max(1, Math.floor(availableWidth / charWidth));
     if (this.wordWrap === 'bounded') {
@@ -956,6 +965,10 @@ export class EditorView implements IEditorTouchHost {
       newOptions.wrappingIndent !== undefined ||
       newOptions.wordBreak !== undefined
     ) {
+      if (this.isViewportWrapping()) {
+        this.scrollContainer.scrollLeft = 0;
+        this.viewport.scrollLeft = 0;
+      }
       this.recomputeWraps();
       this.linesCollection.flush();
       this.gutter.flush();
@@ -1010,7 +1023,9 @@ export class EditorView implements IEditorTouchHost {
       }
     }
     this.updateCanvasHeight();
-    this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
+    const isWrapping = this.isViewportWrapping();
+    const highlightWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
+    this.lineHighlight?.updateWidth(highlightWidth);
   }
 
   private computeMaxLineWidth(): number {
@@ -1038,14 +1053,30 @@ export class EditorView implements IEditorTouchHost {
       this.linesContent.style.left = `${newGutterWidth}px`;
     }
 
-    const totalWidth = this.wordWrap === 'on'
+    const isWrapping = this.isViewportWrapping();
+    const totalWidth = isWrapping
       ? this.viewport.viewportWidth
       : Math.max(
           this.viewport.viewportWidth,
           this.viewport.gutterWidth + this.maxLineWidth + 100
         );
-    this.canvas.style.minWidth = '100%';
-    this.canvas.style.width = `${totalWidth}px`;
+
+    this.canvas.style.minWidth = isWrapping ? '0px' : '100%';
+    this.canvas.style.width = isWrapping ? '100%' : `${totalWidth}px`;
+    this.canvas.style.maxWidth = isWrapping ? '100%' : 'none';
+
+    // Lock horizontal scrolling when viewport wrapping is active (matches VS Code / Monaco behavior)
+    if (isWrapping) {
+      this.scrollContainer.style.overflowX = 'hidden';
+      if (this.scrollContainer.scrollLeft !== 0) {
+        this.scrollContainer.scrollLeft = 0;
+      }
+      this.viewport.scrollLeft = 0;
+      this.rootElement.classList.add('word-wrap');
+    } else {
+      this.scrollContainer.style.overflowX = 'auto';
+      this.rootElement.classList.remove('word-wrap');
+    }
   }
 
   render(): void {
@@ -1095,7 +1126,9 @@ export class EditorView implements IEditorTouchHost {
     this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.lineHighlight.update(viewPos.lineNumber, this.selection.isEmpty(), this.isFocused);
-    this.lineHighlight.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
+    const isWrapping = this.isViewportWrapping();
+    const highlightWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
+    this.lineHighlight.updateWidth(highlightWidth);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
   }
@@ -1104,7 +1137,14 @@ export class EditorView implements IEditorTouchHost {
     // Scroll handling (virtualization trigger)
     this.scrollContainer.addEventListener('scroll', () => {
       this.viewport.scrollTop = this.scrollContainer.scrollTop;
-      this.viewport.scrollLeft = this.scrollContainer.scrollLeft;
+      if (this.isViewportWrapping()) {
+        if (this.scrollContainer.scrollLeft !== 0) {
+          this.scrollContainer.scrollLeft = 0;
+        }
+        this.viewport.scrollLeft = 0;
+      } else {
+        this.viewport.scrollLeft = this.scrollContainer.scrollLeft;
+      }
       this.render();
       this.touchSelectionController?.scheduleUiUpdate();
     });
@@ -1235,7 +1275,8 @@ export class EditorView implements IEditorTouchHost {
       ? { startLineNumber, endLineNumber }
       : this.viewport.getVisibleLines(this.buffer.getLineCount());
     const pos = this.selection.getPosition();
-    const scrollWidth = Math.max(this.maxLineWidth, this.viewport.width);
+    const isWrapping = this.isViewportWrapping();
+    const scrollWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
     this.indentGuides.update(
       visible.startLineNumber,
       visible.endLineNumber,
