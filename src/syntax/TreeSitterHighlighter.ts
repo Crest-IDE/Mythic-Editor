@@ -127,8 +127,13 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static initPromise: Promise<void> | null = null;
   private static loadedLanguages: Map<string, Parser.Language> = new Map();
   private static loadedQueries: Map<string, Parser.Query> = new Map();
-  private static readonly PARSE_CHUNK_SIZE = 4096;
+  private static readonly PARSE_CHUNK_SIZE = 32768;
   private static readonly QUERY_OVERSCAN_LINES = 32;
+  private static readonly ASYNC_PARSE_THRESHOLD_BYTES = 128 * 1024;
+  private static readonly PREFIX_PARSE_LINES = 200;
+  private static readonly PREFIX_PARSE_MAX_BYTES = 24 * 1024;
+  private static readonly TIME_SLICE_MICROS = 10_000;
+  private static readonly MAX_ASYNC_PASSES = 1500;
 
   private currentLanguage: string;
   private parser: Parser | null = null;
@@ -136,6 +141,12 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private buffer: ITextBuffer | null = null;
   private lineTokensMap: Map<number, ILineToken[]> = new Map();
   private tokenizedLines: Set<number> = new Set();
+  private parseGeneration = 0;
+  private asyncParseTimer: ReturnType<typeof setTimeout> | null = null;
+  private asyncParseInProgress = false;
+  private isPartialTree = false;
+  private asyncIdleResolvers: Array<() => void> = [];
+  private asyncUpdateListeners: Set<() => void> = new Set();
 
   constructor(language: string = 'javascript') {
     this.currentLanguage = language;
@@ -302,12 +313,18 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
    * Set or switch active programming language (e.g. 'javascript', 'typescript', 'python').
    */
   setLanguage(language: string): boolean {
+    const langLoaded = TreeSitterHighlighter.loadedLanguages.has(language);
+    if (this.currentLanguage === language && this.parser && langLoaded) {
+      return true;
+    }
+    this.cancelAsyncParse();
     if (this.currentLanguage !== language) {
       this.currentLanguage = language;
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
       }
+      this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
     }
@@ -318,11 +335,69 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     return this.currentLanguage;
   }
 
+  onAsyncUpdate(callback: () => void): () => void {
+    this.asyncUpdateListeners.add(callback);
+    return () => {
+      this.asyncUpdateListeners.delete(callback);
+    };
+  }
+
+  isParsingAsync(): boolean {
+    return this.asyncParseInProgress;
+  }
+
+  waitForIdle(): Promise<void> {
+    if (!this.asyncParseInProgress) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.asyncIdleResolvers.push(resolve);
+    });
+  }
+
+  private resolveAsyncIdle(): void {
+    if (this.asyncIdleResolvers.length === 0) return;
+    const resolvers = this.asyncIdleResolvers;
+    this.asyncIdleResolvers = [];
+    for (let i = 0; i < resolvers.length; i++) {
+      resolvers[i]();
+    }
+  }
+
+  private notifyAsyncUpdate(): void {
+    for (const cb of this.asyncUpdateListeners) {
+      try {
+        cb();
+      } catch (_) {}
+    }
+  }
+
+  private cancelAsyncParse(): void {
+    this.parseGeneration++;
+    if (this.asyncParseTimer !== null) {
+      clearTimeout(this.asyncParseTimer);
+      this.asyncParseTimer = null;
+    }
+    if (this.asyncParseInProgress) {
+      this.asyncParseInProgress = false;
+      if (this.parser) {
+        try {
+          this.parser.setTimeoutMicros(0);
+          this.parser.reset();
+        } catch (_) {}
+      }
+      this.resolveAsyncIdle();
+    }
+  }
+
   dispose(): void {
+    this.cancelAsyncParse();
+    this.asyncUpdateListeners.clear();
     if (this.tree) {
       try { this.tree.delete(); } catch (_) {}
       this.tree = null;
     }
+    this.isPartialTree = false;
     if (this.parser) {
       try { this.parser.delete(); } catch (_) {}
       this.parser = null;
@@ -387,8 +462,134 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     };
   }
 
+  private computePreviewIncludedRange(buffer: ITextBuffer): Parser.Range | null {
+    const lineCount = buffer.getLineCount();
+    if (lineCount <= 0) return null;
+
+    const eolLen = buffer.getEOL().length;
+    const maxLines = Math.min(lineCount, TreeSitterHighlighter.PREFIX_PARSE_LINES);
+    let endIndex = 0;
+    let lastRow = 0;
+    let lastCol = 0;
+
+    for (let line = 1; line <= maxLines; line++) {
+      const lineLen = buffer.getLineLength(line);
+      const nextEnd = endIndex + lineLen + (line < lineCount ? eolLen : 0);
+      if (line > 1 && nextEnd > TreeSitterHighlighter.PREFIX_PARSE_MAX_BYTES) {
+        break;
+      }
+      lastRow = line - 1;
+      lastCol = lineLen;
+      endIndex = nextEnd;
+      if (endIndex >= TreeSitterHighlighter.PREFIX_PARSE_MAX_BYTES) {
+        break;
+      }
+    }
+
+    if (endIndex <= 0) return null;
+    return {
+      startIndex: 0,
+      endIndex,
+      startPosition: { row: 0, column: 0 },
+      endPosition: { row: lastRow, column: lastCol }
+    };
+  }
+
+  private parsePrefixSync(buffer: ITextBuffer, inputFn: Parser.Input): void {
+    if (!this.parser) return;
+    const previewRange = this.computePreviewIncludedRange(buffer);
+    if (!previewRange) return;
+
+    try {
+      this.parser.setTimeoutMicros(0);
+      this.parser.reset();
+      const previewTree = this.parser.parse(inputFn, null, { includedRanges: [previewRange] });
+      if (this.tree) {
+        try { this.tree.delete(); } catch (_) {}
+      }
+      this.tree = previewTree ?? null;
+      this.isPartialTree = Boolean(this.tree);
+    } catch {
+      if (this.tree) {
+        try { this.tree.delete(); } catch (_) {}
+        this.tree = null;
+      }
+      this.isPartialTree = false;
+    }
+    this.lineTokensMap.clear();
+    this.tokenizedLines.clear();
+  }
+
+  private scheduleAsyncFullParse(buffer: ITextBuffer, generation: number): void {
+    if (!this.parser) return;
+    this.asyncParseInProgress = true;
+    this.parser.reset();
+    this.parser.setTimeoutMicros(TreeSitterHighlighter.TIME_SLICE_MICROS);
+
+    const inputFn = this.createBufferInput(buffer);
+    let passes = 0;
+
+    const step = () => {
+      this.asyncParseTimer = null;
+      if (generation !== this.parseGeneration || this.buffer !== buffer || !this.parser) {
+        return;
+      }
+
+      passes++;
+      let parsedTree: Parser.Tree | null = null;
+      let timedOut = false;
+
+      try {
+        parsedTree = this.parser.parse(inputFn) ?? null;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Parsing failed') && passes < TreeSitterHighlighter.MAX_ASYNC_PASSES) {
+          timedOut = true;
+        }
+      }
+
+      if (generation !== this.parseGeneration || this.buffer !== buffer || !this.parser) {
+        if (parsedTree) {
+          try { parsedTree.delete(); } catch (_) {}
+        }
+        return;
+      }
+
+      if (timedOut) {
+        this.asyncParseTimer = setTimeout(step, 0);
+        return;
+      }
+
+      try {
+        this.parser.setTimeoutMicros(0);
+        if (!parsedTree) {
+          this.parser.reset();
+        }
+      } catch (_) {}
+
+      this.asyncParseInProgress = false;
+
+      if (parsedTree) {
+        if (this.tree) {
+          try { this.tree.delete(); } catch (_) {}
+        }
+        this.tree = parsedTree;
+        this.isPartialTree = false;
+        this.lineTokensMap.clear();
+        this.tokenizedLines.clear();
+        this.notifyAsyncUpdate();
+      }
+
+      this.resolveAsyncIdle();
+    };
+
+    this.asyncParseTimer = setTimeout(step, 0);
+  }
+
   /**
    * Parse or incrementally update the Tree-sitter CST.
+   * For large buffers (>128KB), parses a fast viewport prefix synchronously
+   * and completes the full CST in non-blocking ~10ms time slices.
    * Line tokens are queried lazily for the visible viewport via prepareViewport() / getLineTokens().
    */
   update(buffer: ITextBuffer, edits?: ITreeSitterEdit | ITreeSitterEdit[]): void {
@@ -397,10 +598,12 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
     const docLen = buffer.getLength();
     if (docLen === 0) {
+      this.cancelAsyncParse();
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
       }
+      this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
       return;
@@ -409,6 +612,14 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     try {
       const inputFn = this.createBufferInput(buffer);
       const editList = edits ? (Array.isArray(edits) ? edits : [edits]) : null;
+      const isLargeDoc = docLen > TreeSitterHighlighter.ASYNC_PARSE_THRESHOLD_BYTES;
+
+      if (editList && editList.length > 0 && (this.isPartialTree || this.asyncParseInProgress)) {
+        this.cancelAsyncParse();
+        this.parsePrefixSync(buffer, inputFn);
+        this.scheduleAsyncFullParse(buffer, this.parseGeneration);
+        return;
+      }
 
       if (editList && editList.length > 0 && this.tree) {
         const oldTree = this.tree;
@@ -426,6 +637,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         const changedRanges = oldTree.getChangedRanges(newTree);
         try { oldTree.delete(); } catch (_) {}
         this.tree = newTree;
+        this.isPartialTree = false;
 
         if (editList.length === 1) {
           this.applyCacheEditAndInvalidate(editList[0], changedRanges);
@@ -433,21 +645,37 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
           this.lineTokensMap.clear();
           this.tokenizedLines.clear();
         }
-      } else {
+      } else if (isLargeDoc) {
+        this.cancelAsyncParse();
         if (this.tree) {
           try { this.tree.delete(); } catch (_) {}
           this.tree = null;
         }
+        this.isPartialTree = false;
         this.lineTokensMap.clear();
         this.tokenizedLines.clear();
+        this.parsePrefixSync(buffer, inputFn);
+        this.scheduleAsyncFullParse(buffer, this.parseGeneration);
+      } else {
+        this.cancelAsyncParse();
+        if (this.tree) {
+          try { this.tree.delete(); } catch (_) {}
+          this.tree = null;
+        }
+        this.isPartialTree = false;
+        this.lineTokensMap.clear();
+        this.tokenizedLines.clear();
+        this.parser.setTimeoutMicros(0);
         this.tree = this.parser.parse(inputFn) ?? null;
       }
     } catch {
+      this.cancelAsyncParse();
       // Fallback: clear stale tree/tokens on unexpected parser error
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
       }
+      this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
     }

@@ -23,6 +23,7 @@ export interface ILineTokensProvider {
   getLineTokens(lineNumber: number): ILineToken[] | undefined;
   prepareViewport?(startLineNumber: number, endLineNumber: number): void;
   getLineTokensIfCached?(lineNumber: number): ILineToken[] | undefined;
+  onAsyncUpdate?(callback: () => void): () => void;
 }
 
 export interface IViewLineDataProvider {

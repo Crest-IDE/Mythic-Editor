@@ -106,15 +106,24 @@ export class EditorView implements IEditorTouchHost {
   private wordWrapColumn: number = 80;
   private wrappingIndent: WrappingIndent = 'same';
   private wordBreak: WordBreakMode = 'normal';
-  private projections: (ModelLineProjection | null)[] = [];
+  private projections: (ModelLineProjection | null | undefined)[] = [];
   private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer([1]);
   private invalidBracketsTimer: ReturnType<typeof setTimeout> | null = null;
   private foldingTimer: ReturnType<typeof setTimeout> | null = null;
+  private wrapTimer: ReturnType<typeof setTimeout> | null = null;
+  private wrapGeneration: number = 0;
+  private backgroundWrapCursor: number = 1;
+  private hasPendingBackgroundWraps: boolean = false;
   private scrollRafId: number | null = null;
   private foldingEnabled: boolean = true;
   private lineNumbers: LineNumbersMode = 'on';
   private foldingMarkers?: FoldingMarkers;
   private foldingModel: FoldingModel = new FoldingModel();
+  private tokensProviderUnsub: (() => void) | null = null;
+  private lastLanguageAppliedForBuffer: ITextBuffer | null = null;
+  private lastUpdatedTokensBuffer: ITextBuffer | null = null;
+  private lastUpdatedTokensProvider: ILineTokensProvider | null = null;
+  private lastUpdatedProviderLanguage: string | undefined = undefined;
 
   private readonly viewLineDataProvider: IViewLineDataProvider = {
     getLineContent: (line: number) => this.getViewLineContent(line),
@@ -178,10 +187,12 @@ export class EditorView implements IEditorTouchHost {
     let initialTokensProvider = options.tokensProvider;
     if (initialTokensProvider && 'update' in initialTokensProvider && typeof (initialTokensProvider as any).update === 'function') {
       (initialTokensProvider as any).update(this.buffer);
+      this.recordTokensProviderUpdate(initialTokensProvider);
     }
 
     this.gutter = new ViewGutter(this.viewport);
     this.linesCollection = new RenderedLinesCollection(this.linesContent, this.viewport, initialTokensProvider);
+    this.bindTokensProviderAsyncUpdate(initialTokensProvider ?? null);
     this.cursor = new ViewCursor(this.viewport);
     this.selectionOverlay = new ViewSelection(this.viewport);
     this.lineHighlight = new ViewCurrentLineHighlight(this.viewport, options.renderLineHighlight ?? 'all');
@@ -229,12 +240,62 @@ export class EditorView implements IEditorTouchHost {
     const initHeight = initRect.height || this.rootElement.clientHeight || 600;
     this.viewport.setDimensions(initWidth, initHeight);
     this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
-    this.updateInvalidBrackets();
     this.recomputeWraps();
-    this.updateFoldingRanges();
+    if (this.buffer.getLineCount() <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      this.updateInvalidBrackets();
+      this.updateFoldingRanges();
+    } else {
+      this.linesCollection.setInvalidBrackets([]);
+      this.scheduleInvalidBracketsUpdate();
+      this.scheduleFoldingUpdate();
+    }
+    this.lastLanguageAppliedForBuffer = this.buffer;
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
+  }
+
+  private bindTokensProviderAsyncUpdate(provider: ILineTokensProvider | null | undefined): void {
+    if (this.tokensProviderUnsub) {
+      this.tokensProviderUnsub();
+      this.tokensProviderUnsub = null;
+    }
+    if (provider && typeof provider.onAsyncUpdate === 'function') {
+      this.tokensProviderUnsub = provider.onAsyncUpdate(() => {
+        if (this.linesCollection.getTokensProvider() !== provider) return;
+        const totalViewLines = this.getTotalViewLines();
+        const visible = this.viewport.getVisibleLines(totalViewLines);
+        if (typeof provider.prepareViewport === 'function') {
+          const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+          const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+          provider.prepareViewport(startModel, endModel);
+        }
+        this.linesCollection.refresh(this.viewLineDataProvider);
+        this.scheduleInvalidBracketsUpdate();
+        this.render();
+      });
+    }
+  }
+
+  private recordTokensProviderUpdate(provider: ILineTokensProvider | null): void {
+    this.lastUpdatedTokensBuffer = this.buffer;
+    this.lastUpdatedTokensProvider = provider;
+    this.lastUpdatedProviderLanguage =
+      provider && typeof (provider as any).getLanguage === 'function'
+        ? (provider as any).getLanguage()
+        : undefined;
+  }
+
+  private shouldSkipTokensProviderUpdate(provider: ILineTokensProvider | null, expectedGrammar?: string): boolean {
+    if (!provider || this.lastUpdatedTokensProvider !== provider || this.lastUpdatedTokensBuffer !== this.buffer) {
+      return false;
+    }
+    if (expectedGrammar !== undefined) {
+      const currentProviderLang =
+        typeof (provider as any).getLanguage === 'function' ? (provider as any).getLanguage() : undefined;
+      return currentProviderLang === expectedGrammar && this.lastUpdatedProviderLanguage === expectedGrammar;
+    }
+    return false;
   }
 
   getBuffer(): ITextBuffer {
@@ -250,12 +311,15 @@ export class EditorView implements IEditorTouchHost {
       clearTimeout(this.foldingTimer);
       this.foldingTimer = null;
     }
+    this.cancelBackgroundWraps();
     this.buffer = newBuffer;
+    this.lastUpdatedTokensBuffer = null;
     this.editStack.clear();
     this.foldingModel.clear();
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
+      this.recordTokensProviderUpdate(provider);
     }
     this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
     this.viewport.gutterWidth = this.viewport.computeGutterWidth(
@@ -274,24 +338,46 @@ export class EditorView implements IEditorTouchHost {
     this.viewport.scrollTop = 0;
     this.viewport.scrollLeft = 0;
     this.resolveIndentationOptions();
-    this.updateInvalidBrackets();
     const rect = this.rootElement.getBoundingClientRect();
     const width = rect.width || this.rootElement.clientWidth || 800;
     const height = rect.height || this.rootElement.clientHeight || 600;
     this.viewport.setDimensions(width, height);
     this.recomputeWraps();
-    this.updateFoldingRanges();
+    if (this.buffer.getLineCount() <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      this.updateInvalidBrackets();
+      this.updateFoldingRanges();
+    } else {
+      this.linesCollection.setInvalidBrackets([]);
+      this.scheduleInvalidBracketsUpdate();
+      this.scheduleFoldingUpdate();
+    }
+    this.lastLanguageAppliedForBuffer = this.buffer;
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
   }
 
   setTokensProvider(provider: ILineTokensProvider | null): void {
+    const registry = LanguageConfigurationRegistry.getInstance();
+    const expectedGrammar = registry.getGrammarName(this.languageId);
+    if (
+      provider === this.linesCollection.getTokensProvider() &&
+      this.shouldSkipTokensProviderUpdate(provider, expectedGrammar)
+    ) {
+      return;
+    }
+
+    this.bindTokensProviderAsyncUpdate(provider);
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
+      this.recordTokensProviderUpdate(provider);
+    } else {
+      this.lastUpdatedTokensProvider = provider;
+      this.lastUpdatedTokensBuffer = this.buffer;
+      this.lastUpdatedProviderLanguage = undefined;
     }
     this.linesCollection.setTokensProvider(provider);
-    this.updateInvalidBrackets();
+    this.scheduleInvalidBracketsUpdate();
     if (provider && typeof provider.prepareViewport === 'function') {
       const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
       const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
@@ -308,17 +394,36 @@ export class EditorView implements IEditorTouchHost {
       ? registry.getLanguageIdByFilename(langOrFilename)
       : langOrFilename;
 
+    const grammarName = registry.getGrammarName(resolvedLang);
+    const currentProvider = this.linesCollection.getTokensProvider();
+
+    if (resolvedLang === this.languageId && this.lastLanguageAppliedForBuffer === this.buffer) {
+      if (!currentProvider || this.shouldSkipTokensProviderUpdate(currentProvider, grammarName)) {
+        return;
+      }
+    }
+
     this.languageId = resolvedLang;
     this.resolveIndentationOptions();
-    this.updateFoldingRanges();
+    if (this.buffer.getLineCount() <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      if (this.foldingTimer !== null) {
+        clearTimeout(this.foldingTimer);
+        this.foldingTimer = null;
+      }
+      this.updateFoldingRanges();
+    } else {
+      this.scheduleFoldingUpdate();
+    }
+    this.lastLanguageAppliedForBuffer = this.buffer;
     this.applyFoldsToPrefixSum();
-    const grammarName = registry.getGrammarName(resolvedLang);
 
-    const currentProvider = this.linesCollection.getTokensProvider();
     if (currentProvider && 'setLanguage' in currentProvider && typeof (currentProvider as any).setLanguage === 'function') {
       (currentProvider as any).setLanguage(grammarName);
       if ('update' in currentProvider && typeof (currentProvider as any).update === 'function') {
-        (currentProvider as any).update(this.buffer);
+        if (!this.shouldSkipTokensProviderUpdate(currentProvider, grammarName)) {
+          (currentProvider as any).update(this.buffer);
+          this.recordTokensProviderUpdate(currentProvider);
+        }
       }
       if (typeof currentProvider.prepareViewport === 'function') {
         const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
@@ -732,7 +837,141 @@ export class EditorView implements IEditorTouchHost {
     return computedCol;
   }
 
+  private static readonly SYNC_WRAP_MAX_LINES = 2000;
+  private static readonly BG_WRAP_CHUNK_SIZE = 2500;
+
+  private cancelBackgroundWraps(): void {
+    this.wrapGeneration++;
+    if (this.wrapTimer !== null) {
+      clearTimeout(this.wrapTimer);
+      this.wrapTimer = null;
+    }
+    this.hasPendingBackgroundWraps = false;
+  }
+
+  private computeAndStoreWrapForLine(lineNumber: number, wrappingColumn: number): number {
+    const lineText = this.buffer.getLineContent(lineNumber);
+    const breakData = LineBreaksComputer.createLineBreaks(
+      lineNumber,
+      lineText,
+      this.tabSize,
+      wrappingColumn,
+      this.wrappingIndent,
+      this.wordBreak
+    );
+    if (breakData) {
+      const proj = new ModelLineProjection(breakData);
+      this.projections[lineNumber - 1] = proj;
+      return proj.getViewLineCount();
+    }
+    this.projections[lineNumber - 1] = null;
+    return 1;
+  }
+
+  private ensureWrapsForRange(startModelLine: number, endModelLine: number): boolean {
+    if (this.wordWrap === 'off' || !this.hasPendingBackgroundWraps) {
+      return false;
+    }
+    const lineCount = this.buffer.getLineCount();
+    if (this.projections.length !== lineCount || this.prefixSumComputer.getCount() !== lineCount) {
+      return false;
+    }
+    const wrappingColumn = this.computeWrappingColumn();
+    const clampedStart = Math.max(1, startModelLine);
+    const clampedEnd = Math.min(lineCount, endModelLine);
+    const hasFolds = this.foldingModel.hasCollapsedFolds();
+    let changed = false;
+
+    for (let i = clampedStart; i <= clampedEnd; i++) {
+      if (this.projections[i - 1] !== undefined) {
+        continue;
+      }
+      const viewCount = this.computeAndStoreWrapForLine(i, wrappingColumn);
+      if (viewCount > 1 && !(hasFolds && this.foldingModel.isLineHidden(i))) {
+        if (this.prefixSumComputer.setValue(i - 1, viewCount)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  private scheduleBackgroundWraps(wrappingColumn: number, generation: number): void {
+    this.backgroundWrapCursor = 1;
+    let sinceLastHeightSync = 0;
+
+    const processChunk = () => {
+      this.wrapTimer = null;
+      if (generation !== this.wrapGeneration || this.wordWrap === 'off') {
+        return;
+      }
+
+      const lineCount = this.buffer.getLineCount();
+      if (this.projections.length !== lineCount || this.prefixSumComputer.getCount() !== lineCount) {
+        this.hasPendingBackgroundWraps = false;
+        return;
+      }
+
+      const prevScrollTop = this.scrollContainer.scrollTop;
+      let anchorModelLine = 1;
+      let anchorViewBefore = 1;
+      if (prevScrollTop > 0) {
+        const visibleBefore = this.viewport.getVisibleLines(this.getTotalViewLines());
+        anchorViewBefore = visibleBefore.startLineNumber;
+        anchorModelLine = this.getViewLineLocation(anchorViewBefore).modelLineNumber;
+      }
+
+      const hasFolds = this.foldingModel.hasCollapsedFolds();
+      const endLine = Math.min(lineCount, this.backgroundWrapCursor + EditorView.BG_WRAP_CHUNK_SIZE - 1);
+      let chunkChanged = false;
+
+      for (let i = this.backgroundWrapCursor; i <= endLine; i++) {
+        if (this.projections[i - 1] !== undefined) {
+          continue;
+        }
+        const viewCount = this.computeAndStoreWrapForLine(i, wrappingColumn);
+        if (viewCount > 1 && !(hasFolds && this.foldingModel.isLineHidden(i))) {
+          if (this.prefixSumComputer.setValue(i - 1, viewCount)) {
+            chunkChanged = true;
+          }
+        }
+      }
+
+      this.backgroundWrapCursor = endLine + 1;
+      sinceLastHeightSync += EditorView.BG_WRAP_CHUNK_SIZE;
+
+      if (prevScrollTop > 0 && chunkChanged && anchorModelLine > 1) {
+        const anchorViewAfter = this.convertModelPositionToViewPosition(new Position(anchorModelLine, 1)).lineNumber;
+        const deltaViewLines = anchorViewAfter - anchorViewBefore;
+        if (deltaViewLines !== 0) {
+          const nextTop = Math.max(0, prevScrollTop + deltaViewLines * this.viewport.lineHeight);
+          this.scrollContainer.scrollTop = nextTop;
+          this.viewport.scrollTop = nextTop;
+        }
+      }
+
+      if (this.backgroundWrapCursor <= lineCount) {
+        if (chunkChanged && sinceLastHeightSync >= 10000) {
+          sinceLastHeightSync = 0;
+          this.updateCanvasHeight();
+        }
+        this.wrapTimer = setTimeout(processChunk, 0);
+        return;
+      }
+
+      this.hasPendingBackgroundWraps = false;
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.updateCanvasHeight();
+      this.render();
+    };
+
+    this.wrapTimer = setTimeout(processChunk, 0);
+  }
+
   recomputeWraps(): void {
+    this.cancelBackgroundWraps();
     const lineCount = this.buffer.getLineCount();
     if (this.wordWrap === 'off') {
       this.projections = [];
@@ -741,29 +980,34 @@ export class EditorView implements IEditorTouchHost {
     }
 
     const wrappingColumn = this.computeWrappingColumn();
-    const counts = new Uint32Array(lineCount);
-    this.projections = new Array(lineCount);
 
-    for (let i = 1; i <= lineCount; i++) {
-      const lineText = this.buffer.getLineContent(i);
-      const breakData = LineBreaksComputer.createLineBreaks(
-        i,
-        lineText,
-        this.tabSize,
-        wrappingColumn,
-        this.wrappingIndent,
-        this.wordBreak
-      );
-      if (breakData) {
-        const proj = new ModelLineProjection(breakData);
-        this.projections[i - 1] = proj;
-        counts[i - 1] = proj.getViewLineCount();
-      } else {
-        this.projections[i - 1] = null;
-        counts[i - 1] = 1;
+    if (lineCount <= EditorView.SYNC_WRAP_MAX_LINES) {
+      const counts = new Uint32Array(lineCount);
+      this.projections = new Array(lineCount);
+
+      for (let i = 1; i <= lineCount; i++) {
+        const viewCount = this.computeAndStoreWrapForLine(i, wrappingColumn);
+        counts[i - 1] = viewCount;
       }
+      this.prefixSumComputer = new PrefixSumComputer(counts);
+      return;
+    }
+
+    // Large file viewport-first wrapping: wrap initial visible lines synchronously (<2ms)
+    // and fill remaining lines in non-blocking chunks so file open never freezes.
+    const counts = new Uint32Array(lineCount).fill(1);
+    this.projections = new Array(lineCount);
+    const visibleLineBudget = Math.max(200, Math.ceil((this.viewport.height || 600) / (this.viewport.lineHeight || 20)) + 120);
+    const approxTopLine = Math.max(1, Math.floor((this.viewport.scrollTop || 0) / (this.viewport.lineHeight || 20)) + 1);
+    const syncStart = Math.max(1, approxTopLine - 20);
+    const syncEnd = Math.min(lineCount, syncStart + visibleLineBudget);
+
+    for (let i = syncStart; i <= syncEnd; i++) {
+      counts[i - 1] = this.computeAndStoreWrapForLine(i, wrappingColumn);
     }
     this.prefixSumComputer = new PrefixSumComputer(counts);
+    this.hasPendingBackgroundWraps = true;
+    this.scheduleBackgroundWraps(wrappingColumn, this.wrapGeneration);
   }
 
   private updateWrapsAfterEdit(
@@ -835,6 +1079,9 @@ export class EditorView implements IEditorTouchHost {
     } else {
       this.prefixSumComputer.removeValues(startIdx, oldAffectedCount);
       this.prefixSumComputer.insertValues(startIdx, newCounts);
+      if (this.hasPendingBackgroundWraps && lineDelta < 0) {
+        this.backgroundWrapCursor = Math.max(1, this.backgroundWrapCursor + lineDelta);
+      }
     }
 
     return { singleLineUnchangedWrapCount: false };
@@ -1313,6 +1560,12 @@ export class EditorView implements IEditorTouchHost {
       this.updateCanvasHeight();
     }
 
+    if (this.hasPendingBackgroundWraps && this.wordWrap !== 'off') {
+      if (this.ensureWrapsForRange(Math.max(1, clampedLine - 40), Math.min(totalLines, clampedLine + 40))) {
+        this.updateCanvasHeight();
+      }
+    }
+
     const viewPos = this.convertModelPositionToViewPosition(new Position(clampedLine, clampedCol));
     const lineTop = (viewPos.lineNumber - 1) * this.viewport.lineHeight;
     let targetScrollTop = lineTop;
@@ -1509,8 +1762,18 @@ export class EditorView implements IEditorTouchHost {
   }
 
   render(scrollOnly: boolean = false): void {
-    const totalViewLines = this.getTotalViewLines();
-    const visible = this.viewport.getVisibleLines(totalViewLines);
+    let totalViewLines = this.getTotalViewLines();
+    let visible = this.viewport.getVisibleLines(totalViewLines);
+
+    if (this.hasPendingBackgroundWraps && this.wordWrap !== 'off') {
+      const wrapStart = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+      const wrapEnd = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+      if (this.ensureWrapsForRange(wrapStart - 20, wrapEnd + 40)) {
+        totalViewLines = this.getTotalViewLines();
+        visible = this.viewport.getVisibleLines(totalViewLines);
+        this.updateCanvasHeight();
+      }
+    }
 
     // Lazily query syntax tokens only for the visible model line range (+ overscan)
     const provider = this.linesCollection.getTokensProvider();
