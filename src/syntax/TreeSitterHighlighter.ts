@@ -127,6 +127,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static initPromise: Promise<void> | null = null;
   private static loadedLanguages: Map<string, Parser.Language> = new Map();
   private static loadedQueries: Map<string, Parser.Query> = new Map();
+  private static languageLoadPromises: Map<string, Promise<Parser.Language | null>> = new Map();
   private static readonly PARSE_CHUNK_SIZE = 32768;
   private static readonly QUERY_OVERSCAN_LINES = 32;
   private static readonly ASYNC_PARSE_THRESHOLD_BYTES = 128 * 1024;
@@ -136,6 +137,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static readonly MAX_ASYNC_PASSES = 1500;
 
   private currentLanguage: string;
+  private loadedParserLanguage: string | null = null;
   private parser: Parser | null = null;
   private tree: Parser.Tree | null = null;
   private buffer: ITextBuffer | null = null;
@@ -194,9 +196,21 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     scmPathOrUrl?: string
   ): Promise<Parser.Language | null> {
     await TreeSitterHighlighter.init();
-    let lang = TreeSitterHighlighter.loadedLanguages.get(name);
+    const existingLang = TreeSitterHighlighter.loadedLanguages.get(name);
+    if (existingLang) {
+      if (!TreeSitterHighlighter.loadedQueries.has(name)) {
+        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl);
+      }
+      return existingLang;
+    }
 
-    if (!lang) {
+    const cacheKey = wasmPathOrUrl || scmPathOrUrl ? `${name}|${wasmPathOrUrl || ''}|${scmPathOrUrl || ''}` : name;
+    const pending = TreeSitterHighlighter.languageLoadPromises.get(cacheKey);
+    if (pending) {
+      return pending;
+    }
+
+    const loadTask = (async (): Promise<Parser.Language | null> => {
       const defaultPath = () => {
         const fileName = name.startsWith('tree-sitter-') ? `${name}.wasm` : `tree-sitter-${name}.wasm`;
         if (typeof window !== 'undefined' || typeof document !== 'undefined') {
@@ -206,6 +220,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       };
 
       const target = wasmPathOrUrl || defaultPath();
+      let lang: Parser.Language | undefined;
       try {
         const wasmBytes = await fetchBinaryAsset(target);
         lang = await Parser.Language.load(wasmBytes);
@@ -214,14 +229,21 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         console.warn(`[TreeSitterHighlighter] Failed to load language grammar '${name}' from ${target}:`, err);
         return null;
       }
-    }
 
-    // Attempt to load associated .scm queries (Helix / Neovim highlights)
-    if (!TreeSitterHighlighter.loadedQueries.has(name) && lang) {
-      await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl);
-    }
+      // Attempt to load associated .scm queries (Helix / Neovim highlights)
+      if (!TreeSitterHighlighter.loadedQueries.has(name) && lang) {
+        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl);
+      }
 
-    return lang;
+      return lang;
+    })();
+
+    TreeSitterHighlighter.languageLoadPromises.set(cacheKey, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      TreeSitterHighlighter.languageLoadPromises.delete(cacheKey);
+    }
   }
 
   /**
@@ -314,12 +336,18 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
    */
   setLanguage(language: string): boolean {
     const langLoaded = TreeSitterHighlighter.loadedLanguages.has(language);
-    if (this.currentLanguage === language && this.parser && langLoaded) {
+    if (
+      this.currentLanguage === language &&
+      this.parser &&
+      this.loadedParserLanguage === language &&
+      langLoaded
+    ) {
       return true;
     }
     this.cancelAsyncParse();
     if (this.currentLanguage !== language) {
       this.currentLanguage = language;
+      this.loadedParserLanguage = null;
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
@@ -333,6 +361,14 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
   getLanguage(): string {
     return this.currentLanguage;
+  }
+
+  isLanguageReady(): boolean {
+    return Boolean(
+      this.parser &&
+      this.loadedParserLanguage === this.currentLanguage &&
+      TreeSitterHighlighter.loadedLanguages.has(this.currentLanguage)
+    );
   }
 
   onAsyncUpdate(callback: () => void): () => void {
@@ -413,6 +449,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private initParser(language: string): boolean {
     const lang = TreeSitterHighlighter.loadedLanguages.get(language);
     if (!lang) {
+      this.loadedParserLanguage = null;
       return false;
     }
 
@@ -421,8 +458,10 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         this.parser = new Parser();
       }
       this.parser.setLanguage(lang);
+      this.loadedParserLanguage = language;
       return true;
     } catch (err) {
+      this.loadedParserLanguage = null;
       console.warn(`[TreeSitterHighlighter] setLanguage failed for '${language}':`, err);
       return false;
     }
@@ -594,7 +633,17 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
    */
   update(buffer: ITextBuffer, edits?: ITreeSitterEdit | ITreeSitterEdit[]): void {
     this.buffer = buffer;
-    if (!this.parser) return;
+    if (!this.parser || this.loadedParserLanguage !== this.currentLanguage) {
+      this.cancelAsyncParse();
+      if (this.tree) {
+        try { this.tree.delete(); } catch (_) {}
+        this.tree = null;
+      }
+      this.isPartialTree = false;
+      this.lineTokensMap.clear();
+      this.tokenizedLines.clear();
+      return;
+    }
 
     const docLen = buffer.getLength();
     if (docLen === 0) {

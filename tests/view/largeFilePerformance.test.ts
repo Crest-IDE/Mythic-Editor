@@ -187,4 +187,33 @@ describe('Large File Initial Load & Progressive Optimization', () => {
     expect(updateCalls).toBe(1);
     expect(setLangCalls).toBe(0);
   });
+
+  it('applies syntax highlighting on first open even when language WASM loads asynchronously after setLanguage()', async () => {
+    const hl = new TreeSitterHighlighter('javascript');
+    const jsBuf = new PieceTreeTextBuffer('const x = 1;', '\n');
+    const view = new EditorView(new MockElement() as any, jsBuf, {
+      languageId: 'javascript',
+      tokensProvider: hl
+    });
+
+    // Open a Python file BEFORE 'python' grammar is loaded (Crest-IDE first-open flow)
+    const pyBuf = new PieceTreeTextBuffer('def greet(name):\n    return "hi " + name', '\n');
+    view.setBuffer(pyBuf);
+    view.setLanguage('python');
+
+    // While unloaded, parser is not ready for python
+    expect(hl.isLanguageReady()).toBe(false);
+
+    // Async grammar load finishes later, then Crest-IDE calls setLanguage + setTokensProvider
+    const loaded = await TreeSitterHighlighter.loadLanguage('python');
+    expect(loaded).not.toBeNull();
+    expect(hl.setLanguage('python')).toBe(true);
+    expect(hl.isLanguageReady()).toBe(true);
+
+    view.setTokensProvider(hl);
+
+    const tokens = view.getViewLineTokens(1);
+    expect(tokens && tokens.some(t => t.type === 'keyword')).toBe(true);
+    hl.dispose();
+  });
 });

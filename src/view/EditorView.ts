@@ -278,6 +278,16 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private recordTokensProviderUpdate(provider: ILineTokensProvider | null): void {
+    const isReady =
+      provider && typeof (provider as any).isLanguageReady === 'function'
+        ? Boolean((provider as any).isLanguageReady())
+        : true;
+    if (!isReady) {
+      this.lastUpdatedTokensBuffer = null;
+      this.lastUpdatedTokensProvider = null;
+      this.lastUpdatedProviderLanguage = undefined;
+      return;
+    }
     this.lastUpdatedTokensBuffer = this.buffer;
     this.lastUpdatedTokensProvider = provider;
     this.lastUpdatedProviderLanguage =
@@ -288,6 +298,9 @@ export class EditorView implements IEditorTouchHost {
 
   private shouldSkipTokensProviderUpdate(provider: ILineTokensProvider | null, expectedGrammar?: string): boolean {
     if (!provider || this.lastUpdatedTokensProvider !== provider || this.lastUpdatedTokensBuffer !== this.buffer) {
+      return false;
+    }
+    if (typeof (provider as any).isLanguageReady === 'function' && !(provider as any).isLanguageReady()) {
       return false;
     }
     if (expectedGrammar !== undefined) {
@@ -418,14 +431,14 @@ export class EditorView implements IEditorTouchHost {
     this.applyFoldsToPrefixSum();
 
     if (currentProvider && 'setLanguage' in currentProvider && typeof (currentProvider as any).setLanguage === 'function') {
-      (currentProvider as any).setLanguage(grammarName);
+      const langSwitched = (currentProvider as any).setLanguage(grammarName);
       if ('update' in currentProvider && typeof (currentProvider as any).update === 'function') {
-        if (!this.shouldSkipTokensProviderUpdate(currentProvider, grammarName)) {
+        if (langSwitched === false || !this.shouldSkipTokensProviderUpdate(currentProvider, grammarName)) {
           (currentProvider as any).update(this.buffer);
           this.recordTokensProviderUpdate(currentProvider);
         }
       }
-      if (typeof currentProvider.prepareViewport === 'function') {
+      if (langSwitched !== false && typeof currentProvider.prepareViewport === 'function') {
         const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
         const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
         const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
