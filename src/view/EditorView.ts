@@ -282,7 +282,13 @@ export class EditorView implements IEditorTouchHost {
     }
     this.linesCollection.setTokensProvider(provider);
     this.updateInvalidBrackets();
-    this.linesCollection.refresh(this.buffer);
+    if (provider && typeof provider.prepareViewport === 'function') {
+      const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
+      const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+      const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+      provider.prepareViewport(startModel, endModel);
+    }
+    this.linesCollection.refresh(this.viewLineDataProvider);
     this.render();
   }
 
@@ -304,7 +310,13 @@ export class EditorView implements IEditorTouchHost {
       if ('update' in currentProvider && typeof (currentProvider as any).update === 'function') {
         (currentProvider as any).update(this.buffer);
       }
-      this.linesCollection.refresh(this.buffer);
+      if (typeof currentProvider.prepareViewport === 'function') {
+        const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
+        const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+        const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+        currentProvider.prepareViewport(startModel, endModel);
+      }
+      this.linesCollection.refresh(this.viewLineDataProvider);
     }
     this.render();
   }
@@ -1253,7 +1265,7 @@ export class EditorView implements IEditorTouchHost {
         return true;
       case 'HOME': {
         const currentPos = this.selection.getPosition();
-        if (this.wordWrap !== 'off') {
+        if (this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds()) {
           const viewPos = this.convertModelPositionToViewPosition(currentPos, 'right');
           const startOfViewLine = this.convertViewPositionToModelPosition(new Position(viewPos.lineNumber, 1));
           this.setSelection(new Selection(startOfViewLine.lineNumber, startOfViewLine.column, startOfViewLine.lineNumber, startOfViewLine.column));
@@ -1264,7 +1276,7 @@ export class EditorView implements IEditorTouchHost {
       }
       case 'END': {
         const currentPos = this.selection.getPosition();
-        if (this.wordWrap !== 'off') {
+        if (this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds()) {
           const viewPos = this.convertModelPositionToViewPosition(currentPos, 'right');
           const viewLen = this.getViewLineLength(viewPos.lineNumber);
           const endOfViewLine = this.convertViewPositionToModelPosition(new Position(viewPos.lineNumber, viewLen + 1));
@@ -1833,7 +1845,7 @@ export class EditorView implements IEditorTouchHost {
       return;
     }
 
-    if (this.wordWrap !== 'off') {
+    if (this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds()) {
       const viewOpen = this.convertModelRangeToViewRange(match.open);
       const viewClose = this.convertModelRangeToViewRange(match.close);
       const viewMatch: BracketMatch = { open: viewOpen, close: viewClose };

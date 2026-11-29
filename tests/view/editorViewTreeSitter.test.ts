@@ -159,4 +159,43 @@ describe('EditorView with Tree-sitter Integration', () => {
     expect(line1Tokens!.some(t => t.type.startsWith('function') || t.type.startsWith('variable'))).toBe(true);
     expect(line1Tokens!.some(t => t.type === 'string')).toBe(true);
   });
+
+  it('does not duplicate the last line when wordWrap="on" and setTokensProvider/setLanguage is called', () => {
+    const mount = new MockElement();
+    // 2 model lines, line 1 is long enough to wrap into multiple view lines at width 800
+    const longLine = 'const longExpression = ' + Array.from({ length: 20 }, (_, i) => `value_${i}`).join(' + ') + ';';
+    const code = `${longLine}\nconst lastMarker = 999;`;
+    const buffer = new PieceTreeTextBuffer(code, '\n');
+
+    const editor = new EditorView(mount as any, buffer, {
+      wordWrap: 'on'
+    });
+
+    const totalViewLines = editor.getTotalViewLines();
+    expect(totalViewLines).toBeGreaterThan(2);
+
+    // Simulate Crest-IDE openFile sequence: setLanguage then async setTokensProvider
+    editor.setLanguage('javascript');
+    const highlighter = new TreeSitterHighlighter('javascript');
+    editor.setTokensProvider(highlighter);
+
+    // Count how many rendered view lines contain 'lastMarker' -> must be exactly 1 (the last view line)!
+    let lastMarkerRenderCount = 0;
+    const getNodeText = (node: MockNode): string => {
+      if (node.childNodes.length === 0) return node.textContent;
+      return node.childNodes.map(getNodeText).join('');
+    };
+
+    for (let v = 1; v <= totalViewLines; v++) {
+      const el = (editor as any).linesCollection.getLineElement(v) as MockElement;
+      expect(el).toBeDefined();
+      const renderedText = getNodeText(el);
+      if (renderedText.includes('lastMarker')) {
+        lastMarkerRenderCount++;
+      }
+      expect(renderedText).toBe(editor.getViewLineContent(v));
+    }
+
+    expect(lastMarkerRenderCount).toBe(1);
+  });
 });
