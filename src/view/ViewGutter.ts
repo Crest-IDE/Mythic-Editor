@@ -9,6 +9,8 @@
 
 import { Viewport } from './Viewport';
 
+export type FoldIndicatorState = 'expanded' | 'collapsed' | 'none';
+
 export class ViewGutter {
   private static readonly MAX_POOL_SIZE = 128;
 
@@ -16,15 +18,43 @@ export class ViewGutter {
   private readonly viewport: Viewport;
   private renderedNumbers: Map<number, HTMLElement> = new Map();
   private domPool: HTMLElement[] = [];
+  private renderedFoldControls: Map<number, HTMLElement> = new Map();
+  private foldPool: HTMLElement[] = [];
+  private foldControlToLine: Map<HTMLElement, number> = new Map();
+  private onToggleFoldHandler?: (viewLine: number) => void;
 
   constructor(viewport: Viewport) {
     this.viewport = viewport;
     this.container = document.createElement('div');
     this.container.className = 'mythic-gutter';
     this.container.style.width = `${viewport.gutterWidth}px`;
+
+    this.container.addEventListener?.('click', (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const control = target?.closest?.('.mythic-fold-control') as HTMLElement | null;
+      if (!control) return;
+      const viewLine = this.foldControlToLine.get(control);
+      if (viewLine !== undefined && this.onToggleFoldHandler) {
+        e.stopPropagation?.();
+        this.onToggleFoldHandler(viewLine);
+      }
+    });
   }
 
-  update(startLineNumber: number, endLineNumber: number, activeLineNumber?: number, textProvider?: (line: number) => string): void {
+  getFoldControlElement(viewLineNumber: number): HTMLElement | undefined {
+    return this.renderedFoldControls.get(viewLineNumber);
+  }
+
+  update(
+    startLineNumber: number,
+    endLineNumber: number,
+    activeLineNumber?: number,
+    textProvider?: (line: number) => string,
+    foldStateProvider?: (line: number) => FoldIndicatorState,
+    onToggleFold?: (line: number) => void
+  ): void {
+    this.onToggleFoldHandler = onToggleFold;
+
     for (const [line, el] of this.renderedNumbers.entries()) {
       if (line < startLineNumber || line > endLineNumber) {
         if (el.parentNode === this.container) {
@@ -33,6 +63,19 @@ export class ViewGutter {
         this.renderedNumbers.delete(line);
         if (this.domPool.length < ViewGutter.MAX_POOL_SIZE) {
           this.domPool.push(el);
+        }
+      }
+    }
+
+    for (const [line, el] of this.renderedFoldControls.entries()) {
+      if (line < startLineNumber || line > endLineNumber || !foldStateProvider) {
+        if (el.parentNode === this.container) {
+          this.container.removeChild(el);
+        }
+        this.renderedFoldControls.delete(line);
+        this.foldControlToLine.delete(el);
+        if (this.foldPool.length < ViewGutter.MAX_POOL_SIZE) {
+          this.foldPool.push(el);
         }
       }
     }
@@ -69,6 +112,45 @@ export class ViewGutter {
       } else {
         numEl.classList.remove('active');
       }
+
+      if (foldStateProvider) {
+        const foldState = foldStateProvider(line);
+        let foldEl = this.renderedFoldControls.get(line);
+        if (foldState === 'none') {
+          if (foldEl) {
+            if (foldEl.parentNode === this.container) {
+              this.container.removeChild(foldEl);
+            }
+            this.renderedFoldControls.delete(line);
+            this.foldControlToLine.delete(foldEl);
+            if (this.foldPool.length < ViewGutter.MAX_POOL_SIZE) {
+              this.foldPool.push(foldEl);
+            }
+          }
+        } else {
+          if (!foldEl) {
+            foldEl = this.foldPool.pop();
+            if (!foldEl) {
+              foldEl = document.createElement('div');
+            }
+            foldEl.style.height = heightPx;
+            foldEl.style.lineHeight = heightPx;
+            foldEl.style.top = `${this.viewport.getLineTop(line)}px`;
+            this.container.appendChild(foldEl);
+            this.renderedFoldControls.set(line, foldEl);
+          }
+          this.foldControlToLine.set(foldEl, line);
+          const nextClass = `mythic-fold-control ${foldState}`;
+          if (foldEl.className !== nextClass) {
+            foldEl.className = nextClass;
+          }
+          const glyph = foldState === 'collapsed' ? '›' : '⌄';
+          if (foldEl.textContent !== glyph) {
+            foldEl.textContent = glyph;
+          }
+          foldEl.setAttribute?.('aria-label', foldState === 'collapsed' ? 'Expand fold' : 'Collapse fold');
+        }
+      }
     }
   }
 
@@ -80,5 +162,14 @@ export class ViewGutter {
     }
     this.renderedNumbers.clear();
     this.domPool.length = 0;
+
+    for (const el of this.renderedFoldControls.values()) {
+      if (el.parentNode === this.container) {
+        this.container.removeChild(el);
+      }
+    }
+    this.renderedFoldControls.clear();
+    this.foldControlToLine.clear();
+    this.foldPool.length = 0;
   }
 }

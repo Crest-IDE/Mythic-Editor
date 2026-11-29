@@ -36,6 +36,10 @@ import { CursorColumns } from '../core/model/CursorColumns';
 import { LanguageConfigurationRegistry } from '../core/language/LanguageConfigurationRegistry';
 import { OnEnterSupport } from '../core/language/OnEnterSupport';
 import { TouchSelectionController, IEditorTouchHost } from './TouchSelectionController';
+import { FoldingModel } from '../core/language/FoldingModel';
+import { FoldingRegions } from '../core/language/FoldingRanges';
+import { computeRanges } from '../core/language/IndentRangeProvider';
+import type { FoldingMarkers } from '../core/language/languageConfiguration';
 import './editor.css';
 
 export type WordWrapMode = 'off' | 'on' | 'wordWrapColumn' | 'bounded';
@@ -59,6 +63,7 @@ export interface IEditorOptions {
   wordWrapColumn?: number;
   wrappingIndent?: WrappingIndent;
   wordBreak?: WordBreakMode;
+  folding?: boolean;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -102,13 +107,22 @@ export class EditorView implements IEditorTouchHost {
   private projections: (ModelLineProjection | null)[] = [];
   private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer([1]);
   private invalidBracketsTimer: ReturnType<typeof setTimeout> | null = null;
+  private foldingTimer: ReturnType<typeof setTimeout> | null = null;
   private scrollRafId: number | null = null;
+  private foldingEnabled: boolean = true;
+  private foldingMarkers?: FoldingMarkers;
+  private foldingModel: FoldingModel = new FoldingModel();
 
   private readonly viewLineDataProvider: IViewLineDataProvider = {
     getLineContent: (line: number) => this.getViewLineContent(line),
     getLineLength: (line: number) => this.getViewLineLength(line),
     getLineTokens: (line: number) => this.getViewLineTokens(line),
     getInvalidBrackets: (line: number) => this.getViewLineInvalidBrackets(line),
+    isLineCollapsed: (line: number) => {
+      if (!this.foldingModel.hasCollapsedFolds()) return false;
+      const loc = this.getViewLineLocation(line);
+      return loc.outputLineIndex === 0 && this.foldingModel.isHeaderCollapsed(loc.modelLineNumber);
+    },
   };
 
   constructor(targetElement: HTMLElement, buffer: ITextBuffer, options: IEditorOptions = {}) {
@@ -118,6 +132,7 @@ export class EditorView implements IEditorTouchHost {
     this.wordWrapColumn = options.wordWrapColumn ?? 80;
     this.wrappingIndent = options.wrappingIndent ?? 'same';
     this.wordBreak = options.wordBreak ?? 'normal';
+    this.foldingEnabled = options.folding ?? true;
 
     const registry = LanguageConfigurationRegistry.getInstance();
     if (options.filename) {
@@ -209,6 +224,7 @@ export class EditorView implements IEditorTouchHost {
     this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
     this.updateInvalidBrackets();
     this.recomputeWraps();
+    this.updateFoldingRanges();
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
@@ -223,8 +239,13 @@ export class EditorView implements IEditorTouchHost {
       clearTimeout(this.invalidBracketsTimer);
       this.invalidBracketsTimer = null;
     }
+    if (this.foldingTimer !== null) {
+      clearTimeout(this.foldingTimer);
+      this.foldingTimer = null;
+    }
     this.buffer = newBuffer;
     this.editStack.clear();
+    this.foldingModel.clear();
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
@@ -249,6 +270,7 @@ export class EditorView implements IEditorTouchHost {
     const height = rect.height || this.rootElement.clientHeight || 600;
     this.viewport.setDimensions(width, height);
     this.recomputeWraps();
+    this.updateFoldingRanges();
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
@@ -272,6 +294,8 @@ export class EditorView implements IEditorTouchHost {
 
     this.languageId = resolvedLang;
     this.resolveIndentationOptions();
+    this.updateFoldingRanges();
+    this.applyFoldsToPrefixSum();
     const grammarName = registry.getGrammarName(resolvedLang);
 
     const currentProvider = this.linesCollection.getTokensProvider();
@@ -424,6 +448,153 @@ export class EditorView implements IEditorTouchHost {
     }, 60);
   }
 
+  private updateFoldingRanges(): void {
+    if (!this.foldingEnabled) {
+      this.foldingModel.clear();
+      return;
+    }
+    const regions = computeRanges(this.buffer, this.tabSize, this.offSide, this.foldingMarkers);
+    const pos = this.selection.getPosition();
+    this.foldingModel.update(regions, this.buffer.getLineCount(), {
+      startsInside: (startLineNumber: number, endLineNumber: number) =>
+        pos.lineNumber >= startLineNumber && pos.lineNumber <= endLineNumber
+    });
+  }
+
+  private scheduleFoldingUpdate(): void {
+    if (!this.foldingEnabled) return;
+    const lineCount = this.buffer.getLineCount();
+    // Always update synchronously for small files or when folds are active so line offsets stay exact
+    if (lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES || this.foldingModel.hasCollapsedFolds()) {
+      if (this.foldingTimer !== null) {
+        clearTimeout(this.foldingTimer);
+        this.foldingTimer = null;
+      }
+      this.updateFoldingRanges();
+      return;
+    }
+
+    if (this.foldingTimer !== null) {
+      clearTimeout(this.foldingTimer);
+    }
+    this.foldingTimer = setTimeout(() => {
+      this.foldingTimer = null;
+      this.updateFoldingRanges();
+      this.render();
+    }, 60);
+  }
+
+  private applyFoldsToPrefixSum(): void {
+    const lineCount = this.buffer.getLineCount();
+    const hasFolds = this.foldingModel.hasCollapsedFolds();
+
+    if (this.wordWrap === 'off' && !hasFolds) {
+      return;
+    }
+
+    if (this.prefixSumComputer.getCount() !== lineCount) {
+      const counts = new Uint32Array(lineCount);
+      for (let i = 0; i < lineCount; i++) {
+        counts[i] = this.wordWrap === 'off' ? 1 : (this.projections[i]?.getViewLineCount() ?? 1);
+      }
+      this.prefixSumComputer = new PrefixSumComputer(counts);
+    } else {
+      for (let i = 0; i < lineCount; i++) {
+        const baseCount = this.wordWrap === 'off' ? 1 : (this.projections[i]?.getViewLineCount() ?? 1);
+        this.prefixSumComputer.setValue(i, baseCount);
+      }
+    }
+
+    if (hasFolds) {
+      const collapsed = this.foldingModel.getCollapsedRanges();
+      for (let i = 0; i < collapsed.length; i++) {
+        const r = collapsed[i];
+        const hideStart = Math.max(1, r.startLineNumber + 1);
+        const hideEnd = Math.min(lineCount, r.endLineNumber);
+        for (let line = hideStart; line <= hideEnd; line++) {
+          this.prefixSumComputer.setValue(line - 1, 0);
+        }
+      }
+    }
+  }
+
+  private syncFoldsAfterToggle(): void {
+    this.applyFoldsToPrefixSum();
+    const pos = this.selection.getPosition();
+    const enclosing = this.foldingModel.findEnclosingCollapsedRange(pos.lineNumber);
+    if (enclosing) {
+      const headerLine = enclosing.startLineNumber;
+      const col = this.buffer.getLineLength(headerLine) + 1;
+      this.applySelectionState(new Selection(headerLine, col, headerLine, col));
+    }
+    this.linesCollection.flush();
+    this.gutter.flush();
+    this.indentGuides.flush();
+    this.updateCanvasHeight();
+    this.render();
+  }
+
+  // --- Public Code Folding API (VS Code Port) ---
+  toggleFold(lineNumber?: number): boolean {
+    if (!this.foldingEnabled) return false;
+    const targetLine = lineNumber ?? this.selection.getPosition().lineNumber;
+    if (!this.foldingModel.toggleAtLine(targetLine)) {
+      return false;
+    }
+    this.syncFoldsAfterToggle();
+    return true;
+  }
+
+  foldAt(lineNumber?: number): boolean {
+    if (!this.foldingEnabled) return false;
+    const targetLine = lineNumber ?? this.selection.getPosition().lineNumber;
+    if (!this.foldingModel.foldAt(targetLine)) {
+      return false;
+    }
+    this.syncFoldsAfterToggle();
+    return true;
+  }
+
+  unfoldAt(lineNumber?: number): boolean {
+    if (!this.foldingEnabled) return false;
+    const targetLine = lineNumber ?? this.selection.getPosition().lineNumber;
+    if (!this.foldingModel.unfoldAt(targetLine)) {
+      return false;
+    }
+    this.syncFoldsAfterToggle();
+    return true;
+  }
+
+  foldAll(): boolean {
+    if (!this.foldingEnabled) return false;
+    if (!this.foldingModel.foldAll()) {
+      return false;
+    }
+    this.syncFoldsAfterToggle();
+    return true;
+  }
+
+  unfoldAll(): boolean {
+    if (!this.foldingEnabled) return false;
+    if (!this.foldingModel.unfoldAll()) {
+      return false;
+    }
+    this.syncFoldsAfterToggle();
+    return true;
+  }
+
+  getFoldingRegions(): FoldingRegions {
+    return this.foldingModel.regions;
+  }
+
+  isLineFolded(lineNumber: number): boolean {
+    return this.foldingModel.isHeaderCollapsed(lineNumber);
+  }
+
+  isLineHidden(lineNumber: number): boolean {
+    return this.foldingModel.isLineHidden(lineNumber);
+  }
+
   private refreshLines(editInfo?: {
     startModelLine: number;
     prevLineCount: number;
@@ -435,13 +606,22 @@ export class EditorView implements IEditorTouchHost {
       (provider as any).update(this.buffer, editInfo?.treeEdits);
     }
 
+    const hadFolds = this.foldingModel.hasCollapsedFolds();
+
     if (editInfo) {
       this.scheduleInvalidBracketsUpdate();
+      this.scheduleFoldingUpdate();
       const wrapInfo = this.updateWrapsAfterEdit(
         editInfo.startModelLine,
         editInfo.prevLineCount,
         editInfo.endModelLineAfter
       );
+      if (hadFolds || this.foldingModel.hasCollapsedFolds()) {
+        this.applyFoldsToPrefixSum();
+        this.linesCollection.flush();
+        this.gutter.flush();
+        this.indentGuides.flush();
+      }
       // Ensure visible lines are tokenized before refreshing rendered DOM lines
       if (provider && typeof provider.prepareViewport === 'function') {
         const totalViewLines = this.getTotalViewLines();
@@ -450,7 +630,7 @@ export class EditorView implements IEditorTouchHost {
         const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
         provider.prepareViewport(startModel, endModel);
       }
-      if (wrapInfo.singleLineUnchangedWrapCount) {
+      if (!hadFolds && !this.foldingModel.hasCollapsedFolds() && wrapInfo.singleLineUnchangedWrapCount) {
         const viewStart = this.wordWrap === 'off'
           ? editInfo.startModelLine
           : this.prefixSumComputer.getViewLineNumber(editInfo.startModelLine, 0);
@@ -468,6 +648,8 @@ export class EditorView implements IEditorTouchHost {
     } else {
       this.updateInvalidBrackets();
       this.recomputeWraps();
+      this.updateFoldingRanges();
+      this.applyFoldsToPrefixSum();
       if (provider && typeof provider.prepareViewport === 'function') {
         const totalViewLines = this.getTotalViewLines();
         const visible = this.viewport.getVisibleLines(totalViewLines);
@@ -506,6 +688,7 @@ export class EditorView implements IEditorTouchHost {
         this.viewport.scrollLeft = 0;
       }
       this.recomputeWraps();
+      this.applyFoldsToPrefixSum();
       this.linesCollection.flush();
       this.gutter.flush();
       this.layout();
@@ -661,14 +844,14 @@ export class EditorView implements IEditorTouchHost {
   }
 
   getTotalViewLines(): number {
-    if (this.wordWrap === 'off') {
+    if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
       return this.buffer.getLineCount();
     }
     return this.prefixSumComputer.getTotalSum();
   }
 
   getViewLineLocation(viewLineNumber: number): { modelLineNumber: number; outputLineIndex: number } {
-    if (this.wordWrap === 'off') {
+    if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
       const clamped = Math.max(1, Math.min(viewLineNumber, this.buffer.getLineCount()));
       return { modelLineNumber: clamped, outputLineIndex: 0 };
     }
@@ -762,7 +945,7 @@ export class EditorView implements IEditorTouchHost {
     modelPos: Position,
     affinity: 'left' | 'right' = 'right'
   ): Position {
-    if (this.wordWrap === 'off') {
+    if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
       return modelPos;
     }
     const lineIndex = Math.max(0, Math.min(modelPos.lineNumber - 1, this.buffer.getLineCount() - 1));
@@ -777,7 +960,7 @@ export class EditorView implements IEditorTouchHost {
   }
 
   convertViewPositionToModelPosition(viewPos: Position): Position {
-    if (this.wordWrap === 'off') {
+    if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
       const clampedLine = Math.max(1, Math.min(viewPos.lineNumber, this.buffer.getLineCount()));
       const maxCol = this.buffer.getLineLength(clampedLine) + 1;
       return new Position(clampedLine, Math.max(1, Math.min(viewPos.column, maxCol)));
@@ -795,7 +978,7 @@ export class EditorView implements IEditorTouchHost {
   convertModelRangeToViewRange(
     modelRange: Selection | { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }
   ): Selection {
-    if (this.wordWrap === 'off') {
+    if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
       return modelRange instanceof Selection
         ? modelRange
         : new Selection(modelRange.startLineNumber, modelRange.startColumn, modelRange.endLineNumber, modelRange.endColumn);
@@ -1018,7 +1201,19 @@ export class EditorView implements IEditorTouchHost {
       (viewLine: number) => {
         const loc = this.getViewLineLocation(viewLine);
         return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
-      }
+      },
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            return loc.outputLineIndex === 0 ? this.foldingModel.getFoldState(loc.modelLineNumber) : 'none';
+          }
+        : undefined,
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            this.toggleFold(loc.modelLineNumber);
+          }
+        : undefined
     );
     this.lineHighlight.update(viewPos.lineNumber, newSelection.isEmpty(), this.isFocused);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
@@ -1108,6 +1303,14 @@ export class EditorView implements IEditorTouchHost {
     const lineLen = this.buffer.getLineLength(clampedLine);
     const clampedCol = Math.max(1, Math.min(column, lineLen + 1));
 
+    if (this.foldingModel.expandLines([clampedLine])) {
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.indentGuides.flush();
+      this.updateCanvasHeight();
+    }
+
     const viewPos = this.convertModelPositionToViewPosition(new Position(clampedLine, clampedCol));
     const lineTop = (viewPos.lineNumber - 1) * this.viewport.lineHeight;
     let targetScrollTop = lineTop;
@@ -1170,6 +1373,7 @@ export class EditorView implements IEditorTouchHost {
         this.viewport.scrollLeft = 0;
       }
       this.recomputeWraps();
+      this.applyFoldsToPrefixSum();
       this.linesCollection.flush();
       this.gutter.flush();
       this.layout();
@@ -1198,11 +1402,23 @@ export class EditorView implements IEditorTouchHost {
       this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
       return;
     }
+    if (newOptions.folding !== undefined && newOptions.folding !== this.foldingEnabled) {
+      this.foldingEnabled = newOptions.folding;
+      this.updateFoldingRanges();
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.indentGuides.flush();
+      this.updateCanvasHeight();
+      this.render();
+      return;
+    }
     if (
       newOptions.guides !== undefined ||
       newOptions.tabSize !== undefined ||
       newOptions.indentSize !== undefined ||
-      newOptions.detectIndentation !== undefined
+      newOptions.detectIndentation !== undefined ||
+      newOptions.folding !== undefined
     ) {
       this.render();
     }
@@ -1294,8 +1510,9 @@ export class EditorView implements IEditorTouchHost {
     // Track dynamic max line width from visible lines (mirroring Monaco viewLines._ensureMaxLineWidth)
     if (this.wordWrap === 'off') {
       let widthChanged = false;
+      const hasFolds = this.foldingModel.hasCollapsedFolds();
       for (let i = visible.startLineNumber; i <= visible.endLineNumber; i++) {
-        const lineContent = this.buffer.getLineContent(i);
+        const lineContent = hasFolds ? this.getViewLineContent(i) : this.buffer.getLineContent(i);
         const lineWidth = this.viewport.getColumnLeft(lineContent.length + 1, lineContent);
         if (lineWidth > this.maxLineWidth) {
           this.maxLineWidth = lineWidth;
@@ -1319,7 +1536,19 @@ export class EditorView implements IEditorTouchHost {
       (viewLine: number) => {
         const loc = this.getViewLineLocation(viewLine);
         return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
-      }
+      },
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            return loc.outputLineIndex === 0 ? this.foldingModel.getFoldState(loc.modelLineNumber) : 'none';
+          }
+        : undefined,
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            this.toggleFold(loc.modelLineNumber);
+          }
+        : undefined
     );
 
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
@@ -1382,7 +1611,7 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.addEventListener('mousedown', (e: MouseEvent) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control')) {
         return;
       }
       this.isPointerDown = true;
@@ -1411,7 +1640,13 @@ export class EditorView implements IEditorTouchHost {
 
     this.rootElement.addEventListener('click', (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control')) {
+        return;
+      }
+      if (target?.closest?.('.mythic-inline-folded')) {
+        const pos = getPosFromEvent(e.clientX, e.clientY);
+        this.unfoldAt(pos.lineNumber);
+        this.inputController.focus();
         return;
       }
       this.editStack.pushStackElement();
@@ -1477,6 +1712,7 @@ export class EditorView implements IEditorTouchHost {
     const langConfig = registry.getLanguageConfiguration(this.languageId);
     const defaultTabSize = this.options.tabSize ?? langConfig.indentation?.tabSize ?? 4;
     this.offSide = Boolean(langConfig.foldingRules?.offSide);
+    this.foldingMarkers = langConfig.foldingRules?.markers;
 
     if (
       this.options.detectIndentation !== false &&
@@ -1495,17 +1731,28 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private updateIndentGuides(startLineNumber?: number, endLineNumber?: number): void {
+    const useViewAdapter = this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds();
+    const totalLines = this.getTotalViewLines();
     const visible = (startLineNumber !== undefined && endLineNumber !== undefined)
       ? { startLineNumber, endLineNumber }
-      : this.viewport.getVisibleLines(this.buffer.getLineCount());
+      : this.viewport.getVisibleLines(totalLines);
     const pos = this.selection.getPosition();
+    const activeViewLine = useViewAdapter
+      ? this.convertModelPositionToViewPosition(pos).lineNumber
+      : pos.lineNumber;
+    const guideBuffer = useViewAdapter
+      ? ({
+          getLineCount: () => totalLines,
+          getLineContent: (viewLine: number) => this.getViewLineContent(viewLine)
+        } as unknown as ITextBuffer)
+      : this.buffer;
     const isWrapping = this.isViewportWrapping();
     const scrollWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
     this.indentGuides.update(
       visible.startLineNumber,
       visible.endLineNumber,
-      this.buffer,
-      pos.lineNumber,
+      guideBuffer,
+      activeViewLine,
       {
         tabSize: this.tabSize,
         indentSize: this.indentSize,
@@ -2072,7 +2319,7 @@ export class EditorView implements IEditorTouchHost {
         }
         break;
       case 'up':
-        if (this.wordWrap !== 'off') {
+        if (this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds()) {
           const viewPos = this.convertModelPositionToViewPosition(cur, 'right');
           if (viewPos.lineNumber > 1) {
             const targetViewLine = viewPos.lineNumber - 1;
@@ -2091,7 +2338,7 @@ export class EditorView implements IEditorTouchHost {
         }
         break;
       case 'down':
-        if (this.wordWrap !== 'off') {
+        if (this.wordWrap !== 'off' || this.foldingModel.hasCollapsedFolds()) {
           const viewPos = this.convertModelPositionToViewPosition(cur, 'right');
           const totalViewLines = this.getTotalViewLines();
           if (viewPos.lineNumber < totalViewLines) {

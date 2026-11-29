@@ -394,4 +394,39 @@
   background: var(--mythic-toolbar-btn-active-bg, #334155);
 }
 
+/* Code Folding Controls & Inline Placeholder (VS Code style) */
+.mythic-fold-control {
+  position: absolute;
+  right: 4px;
+  width: 16px;
+  text-align: center;
+  color: var(--mythic-gutter-fg, #858585);
+  font-size: 12px;
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  opacity: 0.7;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.mythic-fold-control:hover,
+.mythic-fold-control.collapsed {
+  opacity: 1;
+  color: var(--mythic-gutter-active-fg, #c5c5c5);
+}
+
+.mythic-inline-folded {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background-color: var(--mythic-folded-bg, rgba(82, 139, 255, 0.18));
+  color: var(--mythic-folded-fg, #abb2bf);
+  font-size: 0.85em;
+  line-height: 1.1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+
 

@@ -30,12 +30,14 @@ export interface IViewLineDataProvider {
   getLineLength?(lineNumber: number): number;
   getLineTokens?(lineNumber: number): ILineToken[] | undefined;
   getInvalidBrackets?(lineNumber: number): IInvalidBracket[] | undefined;
+  isLineCollapsed?(lineNumber: number): boolean;
 }
 
 interface IRenderedLineMeta {
   text: string;
   tokens: ILineToken[] | undefined;
   invalidBrackets: IInvalidBracket[] | undefined;
+  isCollapsed: boolean;
 }
 
 function shallowTokensEqual(a: ILineToken[] | undefined, b: ILineToken[] | undefined): boolean {
@@ -311,11 +313,16 @@ export class RenderedLinesCollection {
       ? (buffer as IViewLineDataProvider).getInvalidBrackets!(line)
       : this.invalidBracketsMap.get(line);
 
+    const isCollapsed = ('isLineCollapsed' in buffer && typeof (buffer as IViewLineDataProvider).isLineCollapsed === 'function')
+      ? Boolean((buffer as IViewLineDataProvider).isLineCollapsed!(line))
+      : false;
+
     if (checkDirty) {
       const prevMeta = this.renderedMeta.get(line);
       if (
         prevMeta &&
         prevMeta.text === text &&
+        prevMeta.isCollapsed === isCollapsed &&
         shallowTokensEqual(prevMeta.tokens, tokens) &&
         shallowBracketsEqual(prevMeta.invalidBrackets, invalidBrackets)
       ) {
@@ -323,19 +330,41 @@ export class RenderedLinesCollection {
       }
     }
 
-    this.renderedMeta.set(line, { text, tokens, invalidBrackets });
+    this.renderedMeta.set(line, { text, tokens, invalidBrackets, isCollapsed });
 
     // Empty line: non-breaking space for line height preservation
     if (!text) {
       this.clearLineChildren(lineEl);
-      lineEl.textContent = '\u00a0';
+      if (isCollapsed) {
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createTextNode('\u00a0'));
+        fragment.appendChild(this.acquireSpan('mythic-inline-folded', '...'));
+        if (typeof (lineEl as any).replaceChildren === 'function') {
+          lineEl.replaceChildren(fragment);
+        } else {
+          lineEl.appendChild(fragment);
+        }
+      } else {
+        lineEl.textContent = '\u00a0';
+      }
       return;
     }
 
     // Fast path: no tokens and no invalid brackets for this line, render plain text directly
     if ((!tokens || tokens.length === 0) && (!invalidBrackets || invalidBrackets.length === 0)) {
       this.clearLineChildren(lineEl);
-      lineEl.textContent = text;
+      if (isCollapsed) {
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createTextNode(text));
+        fragment.appendChild(this.acquireSpan('mythic-inline-folded', '...'));
+        if (typeof (lineEl as any).replaceChildren === 'function') {
+          lineEl.replaceChildren(fragment);
+        } else {
+          lineEl.appendChild(fragment);
+        }
+      } else {
+        lineEl.textContent = text;
+      }
       return;
     }
 
@@ -365,6 +394,9 @@ export class RenderedLinesCollection {
       if (validLinear) {
         if (cursor < len) {
           fragment.appendChild(document.createTextNode(text.slice(cursor, len)));
+        }
+        if (isCollapsed) {
+          fragment.appendChild(this.acquireSpan('mythic-inline-folded', '...'));
         }
         this.clearLineChildren(lineEl);
         if (typeof (lineEl as any).replaceChildren === 'function') {
@@ -452,6 +484,10 @@ export class RenderedLinesCollection {
       } else {
         fragment.appendChild(document.createTextNode(sliceText));
       }
+    }
+
+    if (isCollapsed) {
+      fragment.appendChild(this.acquireSpan('mythic-inline-folded', '...'));
     }
 
     this.clearLineChildren(lineEl);

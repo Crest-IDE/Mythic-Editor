@@ -10,4 +10,7 @@ export * from './OnEnterSupport';
 export * from './BracketMatching';
 export * from './IndentGuides';
 export * from './IndentationGuesser';
+export * from './FoldingRanges';
+export * from './IndentRangeProvider';
+export * from './FoldingModel';
 
