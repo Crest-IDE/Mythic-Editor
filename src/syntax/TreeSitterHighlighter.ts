@@ -503,7 +503,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     try {
       this.parser.setTimeoutMicros(0);
       this.parser.reset();
-      const previewTree = this.parser.parse(inputFn, null, { includedRanges: [previewRange] });
+      const previewTree = this.parser.parse(inputFn, undefined, { includedRanges: [previewRange] });
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
       }
