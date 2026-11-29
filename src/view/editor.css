@@ -117,6 +117,11 @@
   background-color: var(--mythic-line-highlight-bg, #2c313a);
 }
 
+.mythic-line-number.relative-current-line-number {
+  text-align: left;
+  padding-left: 8px;
+}
+
 .mythic-gutter.inactive .mythic-line-number.active {
   background-color: var(--mythic-line-highlight-inactive-bg, rgba(255, 255, 255, 0.02));
 }

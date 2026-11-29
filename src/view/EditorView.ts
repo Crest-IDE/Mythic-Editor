@@ -43,6 +43,7 @@ import type { FoldingMarkers } from '../core/language/languageConfiguration';
 import './editor.css';
 
 export type WordWrapMode = 'off' | 'on' | 'wordWrapColumn' | 'bounded';
+export type LineNumbersMode = 'on' | 'off' | 'relative' | 'interval' | ((lineNumber: number) => string);
 export { WrappingIndent };
 export type { WordBreakMode };
 
@@ -64,6 +65,7 @@ export interface IEditorOptions {
   wrappingIndent?: WrappingIndent;
   wordBreak?: WordBreakMode;
   folding?: boolean;
+  lineNumbers?: LineNumbersMode;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -110,6 +112,7 @@ export class EditorView implements IEditorTouchHost {
   private foldingTimer: ReturnType<typeof setTimeout> | null = null;
   private scrollRafId: number | null = null;
   private foldingEnabled: boolean = true;
+  private lineNumbers: LineNumbersMode = 'on';
   private foldingMarkers?: FoldingMarkers;
   private foldingModel: FoldingModel = new FoldingModel();
 
@@ -133,6 +136,7 @@ export class EditorView implements IEditorTouchHost {
     this.wrappingIndent = options.wrappingIndent ?? 'same';
     this.wordBreak = options.wordBreak ?? 'normal';
     this.foldingEnabled = options.folding ?? true;
+    this.lineNumbers = options.lineNumbers ?? 'on';
 
     const registry = LanguageConfigurationRegistry.getInstance();
     if (options.filename) {
@@ -150,7 +154,10 @@ export class EditorView implements IEditorTouchHost {
 
     // 2. Initialize Viewport (Monaco layout info computation)
     this.viewport = new Viewport(this.metrics.lineHeight, this.metrics.charWidth, this.metrics.spaceWidth);
-    this.viewport.gutterWidth = this.viewport.computeGutterWidth(this.buffer.getLineCount());
+    this.viewport.gutterWidth = this.viewport.computeGutterWidth(
+      this.buffer.getLineCount(),
+      this.lineNumbers !== 'off'
+    );
 
     // 3. Construct DOM structure
     this.rootElement = document.createElement('div');
@@ -251,7 +258,10 @@ export class EditorView implements IEditorTouchHost {
       (provider as any).update(this.buffer);
     }
     this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
-    this.viewport.gutterWidth = this.viewport.computeGutterWidth(this.buffer.getLineCount());
+    this.viewport.gutterWidth = this.viewport.computeGutterWidth(
+      this.buffer.getLineCount(),
+      this.lineNumbers !== 'off'
+    );
     this.gutter.container.style.width = `${this.viewport.gutterWidth}px`;
     this.linesContent.style.left = `${this.viewport.gutterWidth}px`;
     this.linesCollection.flush();
@@ -1206,27 +1216,7 @@ export class EditorView implements IEditorTouchHost {
 
     const totalViewLines = this.getTotalViewLines();
     const visible = this.viewport.getVisibleLines(totalViewLines);
-    this.gutter.update(
-      visible.startLineNumber,
-      visible.endLineNumber,
-      this.shouldRenderGutterHighlight() ? viewPos.lineNumber : undefined,
-      (viewLine: number) => {
-        const loc = this.getViewLineLocation(viewLine);
-        return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
-      },
-      this.foldingEnabled
-        ? (viewLine: number) => {
-            const loc = this.getViewLineLocation(viewLine);
-            return loc.outputLineIndex === 0 ? this.foldingModel.getFoldState(loc.modelLineNumber) : 'none';
-          }
-        : undefined,
-      this.foldingEnabled
-        ? (viewLine: number) => {
-            const loc = this.getViewLineLocation(viewLine);
-            this.toggleFold(loc.modelLineNumber);
-          }
-        : undefined
-    );
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
     this.lineHighlight.update(viewPos.lineNumber, newSelection.isEmpty(), this.isFocused);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
@@ -1365,6 +1355,10 @@ export class EditorView implements IEditorTouchHost {
     if (newOptions.wordBreak !== undefined) {
       this.wordBreak = newOptions.wordBreak;
     }
+    const lineNumbersChanged = newOptions.lineNumbers !== undefined && newOptions.lineNumbers !== this.lineNumbers;
+    if (lineNumbersChanged) {
+      this.lineNumbers = newOptions.lineNumbers!;
+    }
     if (
       newOptions.tabSize !== undefined ||
       newOptions.indentSize !== undefined ||
@@ -1378,8 +1372,12 @@ export class EditorView implements IEditorTouchHost {
       newOptions.wordWrap !== undefined ||
       newOptions.wordWrapColumn !== undefined ||
       newOptions.wrappingIndent !== undefined ||
-      newOptions.wordBreak !== undefined
+      newOptions.wordBreak !== undefined ||
+      lineNumbersChanged
     ) {
+      if (lineNumbersChanged) {
+        this.updateCanvasHeight();
+      }
       if (this.isViewportWrapping()) {
         this.scrollContainer.scrollLeft = 0;
         this.viewport.scrollLeft = 0;
@@ -1474,7 +1472,10 @@ export class EditorView implements IEditorTouchHost {
     this.canvas.style.minHeight = '100%';
     this.canvas.style.height = `${totalHeight}px`;
 
-    const newGutterWidth = this.viewport.computeGutterWidth(this.buffer.getLineCount());
+    const newGutterWidth = this.viewport.computeGutterWidth(
+      this.buffer.getLineCount(),
+      this.lineNumbers !== 'off'
+    );
     if (newGutterWidth !== this.viewport.gutterWidth) {
       this.viewport.gutterWidth = newGutterWidth;
       this.gutter.container.style.width = `${newGutterWidth}px`;
@@ -1541,27 +1542,7 @@ export class EditorView implements IEditorTouchHost {
     const pos = this.selection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
 
-    this.gutter.update(
-      visible.startLineNumber,
-      visible.endLineNumber,
-      this.shouldRenderGutterHighlight() ? viewPos.lineNumber : undefined,
-      (viewLine: number) => {
-        const loc = this.getViewLineLocation(viewLine);
-        return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
-      },
-      this.foldingEnabled
-        ? (viewLine: number) => {
-            const loc = this.getViewLineLocation(viewLine);
-            return loc.outputLineIndex === 0 ? this.foldingModel.getFoldState(loc.modelLineNumber) : 'none';
-          }
-        : undefined,
-      this.foldingEnabled
-        ? (viewLine: number) => {
-            const loc = this.getViewLineLocation(viewLine);
-            this.toggleFold(loc.modelLineNumber);
-          }
-        : undefined
-    );
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
 
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
 
@@ -1678,6 +1659,70 @@ export class EditorView implements IEditorTouchHost {
     });
   }
 
+  // --- Public Line Numbers API (VS Code Port) ---
+  getLineNumbers(): LineNumbersMode {
+    return this.lineNumbers;
+  }
+
+  setLineNumbers(mode: LineNumbersMode): void {
+    this.updateOptions({ lineNumbers: mode });
+  }
+
+  private formatViewLineNumber(viewLine: number, activeModelLine: number): string {
+    const loc = this.getViewLineLocation(viewLine);
+    if (loc.outputLineIndex !== 0) {
+      return '';
+    }
+    const modelLine = loc.modelLineNumber;
+    if (this.lineNumbers === 'off') {
+      return '';
+    }
+    if (typeof this.lineNumbers === 'function') {
+      return this.lineNumbers(modelLine);
+    }
+    if (this.lineNumbers === 'relative') {
+      const diff = Math.abs(activeModelLine - modelLine);
+      return diff === 0 ? String(modelLine) : String(diff);
+    }
+    if (this.lineNumbers === 'interval') {
+      if (modelLine === activeModelLine || modelLine % 10 === 0 || modelLine === this.buffer.getLineCount()) {
+        return String(modelLine);
+      }
+      return '';
+    }
+    return String(modelLine);
+  }
+
+  private updateGutter(
+    startLineNumber: number,
+    endLineNumber: number,
+    activeViewLine: number,
+    activeModelLine: number
+  ): void {
+    const showLineNumbers = this.lineNumbers !== 'off';
+    const isRelative = this.lineNumbers === 'relative';
+    this.gutter.update(
+      startLineNumber,
+      endLineNumber,
+      this.shouldRenderGutterHighlight() ? activeViewLine : undefined,
+      showLineNumbers ? (viewLine: number) => this.formatViewLineNumber(viewLine, activeModelLine) : undefined,
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            return loc.outputLineIndex === 0 ? this.foldingModel.getFoldState(loc.modelLineNumber) : 'none';
+          }
+        : undefined,
+      this.foldingEnabled
+        ? (viewLine: number) => {
+            const loc = this.getViewLineLocation(viewLine);
+            this.toggleFold(loc.modelLineNumber);
+          }
+        : undefined,
+      showLineNumbers,
+      isRelative
+    );
+  }
+
   // --- Public Current Line Highlight API (VS Code Port) ---
   getRenderLineHighlight(): LineHighlightMode {
     return this.lineHighlight.getMode();
@@ -1687,13 +1732,10 @@ export class EditorView implements IEditorTouchHost {
     this.options.renderLineHighlight = mode;
     this.lineHighlight.setMode(mode);
     const pos = this.selection.getPosition();
-    this.lineHighlight.update(pos.lineNumber, this.selection.isEmpty(), this.isFocused);
-    const visible = this.viewport.getVisibleLines(this.buffer.getLineCount());
-    this.gutter.update(
-      visible.startLineNumber,
-      visible.endLineNumber,
-      this.shouldRenderGutterHighlight() ? pos.lineNumber : undefined
-    );
+    const viewPos = this.convertModelPositionToViewPosition(pos);
+    this.lineHighlight.update(viewPos.lineNumber, this.selection.isEmpty(), this.isFocused);
+    const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
   }
 
   getLineHighlight(): ViewCurrentLineHighlight {

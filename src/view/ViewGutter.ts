@@ -45,18 +45,24 @@ export class ViewGutter {
     return this.renderedFoldControls.get(viewLineNumber);
   }
 
+  getLineNumberElement(viewLineNumber: number): HTMLElement | undefined {
+    return this.renderedNumbers.get(viewLineNumber);
+  }
+
   update(
     startLineNumber: number,
     endLineNumber: number,
     activeLineNumber?: number,
     textProvider?: (line: number) => string,
     foldStateProvider?: (line: number) => FoldIndicatorState,
-    onToggleFold?: (line: number) => void
+    onToggleFold?: (line: number) => void,
+    showLineNumbers: boolean = true,
+    isRelative: boolean = false
   ): void {
     this.onToggleFoldHandler = onToggleFold;
 
     for (const [line, el] of this.renderedNumbers.entries()) {
-      if (line < startLineNumber || line > endLineNumber) {
+      if (!showLineNumbers || line < startLineNumber || line > endLineNumber) {
         if (el.parentNode === this.container) {
           this.container.removeChild(el);
         }
@@ -83,34 +89,42 @@ export class ViewGutter {
     const heightPx = `${this.viewport.lineHeight}px`;
 
     for (let line = startLineNumber; line <= endLineNumber; line++) {
-      let numEl = this.renderedNumbers.get(line);
-      const nextText = textProvider ? textProvider(line) : line.toString();
+      if (showLineNumbers) {
+        let numEl = this.renderedNumbers.get(line);
+        const nextText = textProvider ? textProvider(line) : line.toString();
 
-      if (!numEl) {
-        numEl = this.domPool.pop();
         if (!numEl) {
-          numEl = document.createElement('div');
-          numEl.className = 'mythic-line-number';
-        }
-        numEl.style.height = heightPx;
-        numEl.style.lineHeight = heightPx;
-        numEl.style.top = `${this.viewport.getLineTop(line)}px`;
-        if (numEl.textContent !== nextText) {
-          numEl.textContent = nextText;
+          numEl = this.domPool.pop();
+          if (!numEl) {
+            numEl = document.createElement('div');
+            numEl.className = 'mythic-line-number';
+          }
+          numEl.style.height = heightPx;
+          numEl.style.lineHeight = heightPx;
+          numEl.style.top = `${this.viewport.getLineTop(line)}px`;
+          if (numEl.textContent !== nextText) {
+            numEl.textContent = nextText;
+          }
+
+          this.container.appendChild(numEl);
+          this.renderedNumbers.set(line, numEl);
+        } else {
+          if (textProvider && numEl.textContent !== nextText) {
+            numEl.textContent = nextText;
+          }
         }
 
-        this.container.appendChild(numEl);
-        this.renderedNumbers.set(line, numEl);
-      } else {
-        if (textProvider && numEl.textContent !== nextText) {
-          numEl.textContent = nextText;
+        if (line === activeLineNumber) {
+          numEl.classList.add('active');
+          if (isRelative) {
+            numEl.classList.add('relative-current-line-number');
+          } else {
+            numEl.classList.remove('relative-current-line-number');
+          }
+        } else {
+          numEl.classList.remove('active');
+          numEl.classList.remove('relative-current-line-number');
         }
-      }
-
-      if (line === activeLineNumber) {
-        numEl.classList.add('active');
-      } else {
-        numEl.classList.remove('active');
       }
 
       if (foldStateProvider) {

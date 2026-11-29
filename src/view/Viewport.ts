@@ -41,7 +41,10 @@ export class Viewport {
    * Monaco-equivalent calculation for line numbers margin and contentLeft offset.
    * Reference: vs/editor/common/config/editorOptions.ts (computeLayoutInfo)
    */
-  computeGutterWidth(totalLineCount: number): number {
+  computeGutterWidth(totalLineCount: number, showLineNumbers: boolean = true): number {
+    if (!showLineNumbers) {
+      return this.lineDecorationsWidth;
+    }
     const digitCount = Math.max(
       this.lineNumbersMinChars,
       Math.floor(Math.log10(Math.max(1, totalLineCount))) + 1
