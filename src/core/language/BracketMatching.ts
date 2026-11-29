@@ -307,11 +307,37 @@ export class BracketMatching {
     // Sort pairs by length descending so multi-character brackets match first if any
     const allPairs = [...brackets].sort((a, b) => Math.max(b[0].length, b[1].length) - Math.max(a[0].length, a[1].length));
 
+    // Fast O(1) first-char filter so non-bracket characters avoid startsWith() and token lookups
+    const asciiMask = new Uint8Array(128);
+    let nonAsciiStarts: Set<number> | null = null;
+    let allSingleChar = true;
+    for (let p = 0; p < allPairs.length; p++) {
+      const open = allPairs[p][0];
+      const close = allPairs[p][1];
+      if (open.length !== 1 || close.length !== 1) {
+        allSingleChar = false;
+      }
+      const c1 = open.charCodeAt(0);
+      if (c1 < 128) asciiMask[c1] = 1;
+      else {
+        if (!nonAsciiStarts) nonAsciiStarts = new Set();
+        nonAsciiStarts.add(c1);
+      }
+      const c2 = close.charCodeAt(0);
+      if (c2 < 128) asciiMask[c2] = 1;
+      else {
+        if (!nonAsciiStarts) nonAsciiStarts = new Set();
+        nonAsciiStarts.add(c2);
+      }
+    }
+
     interface RawBracketToken {
       kind: 'open' | 'close';
       char: string;
       pairChar: string;
-      range: Range;
+      line: number;
+      startCol: number;
+      endCol: number;
     }
 
     const tokens: RawBracketToken[] = [];
@@ -319,44 +345,123 @@ export class BracketMatching {
     for (let line = 1; line <= lineCount; line++) {
       const lineContent = buffer.getLineContent(line);
       const len = lineContent.length;
+      if (len === 0) continue;
+
+      let lineTokens: Array<{ startIndex: number; endIndex: number; type: string }> | undefined;
+      let fetchedLineTokens = false;
+
       let i = 0;
       while (i < len) {
-        if (this.isIgnoredToken(line, i, tokensProvider)) {
+        const code = lineContent.charCodeAt(i);
+        const maybeBracket = code < 128
+          ? asciiMask[code] === 1
+          : (nonAsciiStarts !== null && nonAsciiStarts.has(code));
+
+        if (!maybeBracket) {
           i++;
           continue;
         }
 
-        let matched = false;
-        for (const [open, close] of allPairs) {
-          if (lineContent.startsWith(open, i)) {
-            tokens.push({
-              kind: 'open',
-              char: open,
-              pairChar: close,
-              range: new Range(line, i + 1, line, i + 1 + open.length)
-            });
-            i += open.length;
-            matched = true;
-            break;
-          } else if (lineContent.startsWith(close, i)) {
-            tokens.push({
-              kind: 'close',
-              char: close,
-              pairChar: open,
-              range: new Range(line, i + 1, line, i + 1 + close.length)
-            });
-            i += close.length;
-            matched = true;
-            break;
+        if (tokensProvider) {
+          if (!fetchedLineTokens) {
+            lineTokens = tokensProvider.getLineTokens(line);
+            fetchedLineTokens = true;
+          }
+          if (lineTokens && lineTokens.length > 0) {
+            let ignored = false;
+            for (let t = 0; t < lineTokens.length; t++) {
+              const tok = lineTokens[t];
+              if (i >= tok.startIndex && i < tok.endIndex) {
+                const type = tok.type || '';
+                const lower = type.toLowerCase();
+                if (lower === 'comment' || lower.startsWith('comment') || lower === 'string' || lower.startsWith('string')) {
+                  ignored = true;
+                  break;
+                }
+              }
+            }
+            if (ignored) {
+              i++;
+              continue;
+            }
           }
         }
+
+        let matched = false;
+        if (allSingleChar) {
+          const ch = lineContent[i];
+          for (let p = 0; p < allPairs.length; p++) {
+            const pair = allPairs[p];
+            if (ch === pair[0]) {
+              tokens.push({
+                kind: 'open',
+                char: pair[0],
+                pairChar: pair[1],
+                line,
+                startCol: i + 1,
+                endCol: i + 2
+              });
+              i++;
+              matched = true;
+              break;
+            } else if (ch === pair[1]) {
+              tokens.push({
+                kind: 'close',
+                char: pair[1],
+                pairChar: pair[0],
+                line,
+                startCol: i + 1,
+                endCol: i + 2
+              });
+              i++;
+              matched = true;
+              break;
+            }
+          }
+        } else {
+          for (let p = 0; p < allPairs.length; p++) {
+            const open = allPairs[p][0];
+            const close = allPairs[p][1];
+            if (lineContent.startsWith(open, i)) {
+              tokens.push({
+                kind: 'open',
+                char: open,
+                pairChar: close,
+                line,
+                startCol: i + 1,
+                endCol: i + 1 + open.length
+              });
+              i += open.length;
+              matched = true;
+              break;
+            } else if (lineContent.startsWith(close, i)) {
+              tokens.push({
+                kind: 'close',
+                char: close,
+                pairChar: open,
+                line,
+                startCol: i + 1,
+                endCol: i + 1 + close.length
+              });
+              i += close.length;
+              matched = true;
+              break;
+            }
+          }
+        }
+
         if (!matched) {
           i++;
         }
       }
     }
 
+    if (tokens.length === 0) {
+      return invalidBrackets;
+    }
+
     let tokenIndex = 0;
+    const openedCounts = new Map<string, number>();
 
     function peek(): RawBracketToken | undefined {
       return tokens[tokenIndex];
@@ -366,21 +471,21 @@ export class BracketMatching {
       return tokens[tokenIndex++];
     }
 
-    function parseList(openedBracketIds: Set<string>): void {
+    function parseList(): void {
       while (true) {
         const token = peek();
         if (!token) {
           break;
         }
-        if (token.kind === 'close' && openedBracketIds.has(token.pairChar)) {
+        if (token.kind === 'close' && (openedCounts.get(token.pairChar) || 0) > 0) {
           break;
         }
 
-        parseChild(openedBracketIds);
+        parseChild();
       }
     }
 
-    function parseChild(openedBracketIds: Set<string>): void {
+    function parseChild(): void {
       const token = read();
       if (!token) {
         return;
@@ -388,7 +493,7 @@ export class BracketMatching {
 
       if (token.kind === 'close') {
         invalidBrackets.push({
-          range: token.range,
+          range: new Range(token.line, token.startCol, token.line, token.endCol),
           char: token.char,
           type: 'unexpected-closing-bracket'
         });
@@ -396,17 +501,19 @@ export class BracketMatching {
       }
 
       if (token.kind === 'open') {
-        const childOpened = new Set(openedBracketIds);
-        childOpened.add(token.char);
+        const prevCount = openedCounts.get(token.char) || 0;
+        openedCounts.set(token.char, prevCount + 1);
 
-        parseList(childOpened);
+        parseList();
+
+        openedCounts.set(token.char, prevCount);
 
         const nextToken = peek();
         if (nextToken && nextToken.kind === 'close' && nextToken.pairChar === token.char) {
           read();
         } else {
           invalidBrackets.push({
-            range: token.range,
+            range: new Range(token.line, token.startCol, token.line, token.endCol),
             char: token.char,
             type: 'unclosed-opening-bracket'
           });
@@ -414,14 +521,16 @@ export class BracketMatching {
       }
     }
 
-    parseList(new Set<string>());
+    parseList();
 
-    invalidBrackets.sort((a, b) => {
-      if (a.range.startLineNumber !== b.range.startLineNumber) {
-        return a.range.startLineNumber - b.range.startLineNumber;
-      }
-      return a.range.startColumn - b.range.startColumn;
-    });
+    if (invalidBrackets.length > 1) {
+      invalidBrackets.sort((a, b) => {
+        if (a.range.startLineNumber !== b.range.startLineNumber) {
+          return a.range.startLineNumber - b.range.startLineNumber;
+        }
+        return a.range.startColumn - b.range.startColumn;
+      });
+    }
 
     return invalidBrackets;
   }

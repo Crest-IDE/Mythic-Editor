@@ -30,10 +30,49 @@ export interface IViewLineDataProvider {
   getInvalidBrackets?(lineNumber: number): IInvalidBracket[] | undefined;
 }
 
+interface IRenderedLineMeta {
+  text: string;
+  tokens: ILineToken[] | undefined;
+  invalidBrackets: IInvalidBracket[] | undefined;
+}
+
+function shallowTokensEqual(a: ILineToken[] | undefined, b: ILineToken[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return a === undefined && b === undefined || (a?.length === 0 && b?.length === 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].startIndex !== b[i].startIndex || a[i].endIndex !== b[i].endIndex || a[i].type !== b[i].type) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shallowBracketsEqual(a: IInvalidBracket[] | undefined, b: IInvalidBracket[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (!a || a.length === 0) && (!b || b.length === 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ar = a[i].range;
+    const br = b[i].range;
+    if (ar.startColumn !== br.startColumn || ar.endColumn !== br.endColumn || a[i].type !== b[i].type) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class RenderedLinesCollection {
+  private static readonly MAX_POOL_SIZE = 128;
+  private static readonly MAX_SPAN_POOL_SIZE = 512;
+  private static readonly tokenClassCache: Map<string, string> = new Map();
+
   private readonly container: HTMLElement;
   private readonly viewport: Viewport;
   private renderedMap: Map<number, HTMLElement> = new Map();
+  private renderedMeta: Map<number, IRenderedLineMeta> = new Map();
+  private domPool: HTMLElement[] = [];
+  private spanPool: HTMLElement[] = [];
   private tokensProvider: ILineTokensProvider | null = null;
   private invalidBracketsMap: Map<number, IInvalidBracket[]> = new Map();
 
@@ -45,6 +84,21 @@ export class RenderedLinesCollection {
     this.container = container;
     this.viewport = viewport;
     this.tokensProvider = tokensProvider;
+  }
+
+  private static getTokenClassName(tokenType: string): string {
+    let cached = RenderedLinesCollection.tokenClassCache.get(tokenType);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const sanitizedType = tokenType.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const dashIdx = sanitizedType.indexOf('-');
+    const baseType = dashIdx !== -1 ? sanitizedType.slice(0, dashIdx) : sanitizedType;
+    cached = baseType !== sanitizedType
+      ? `mtk-${sanitizedType} mythic-token-${sanitizedType} mtk-${baseType} mythic-token-${baseType}`
+      : `mtk-${sanitizedType} mythic-token-${sanitizedType}`;
+    RenderedLinesCollection.tokenClassCache.set(tokenType, cached);
+    return cached;
   }
 
   /**
@@ -61,6 +115,7 @@ export class RenderedLinesCollection {
       }
       list.push(b);
     }
+    this.renderedMeta.clear();
   }
 
   getInvalidBrackets(lineNumber: number): IInvalidBracket[] | undefined {
@@ -72,6 +127,7 @@ export class RenderedLinesCollection {
    */
   setTokensProvider(provider: ILineTokensProvider | null): void {
     this.tokensProvider = provider;
+    this.renderedMeta.clear();
   }
 
   getTokensProvider(): ILineTokensProvider | null {
@@ -118,44 +174,61 @@ export class RenderedLinesCollection {
     tokensProvider?: ILineTokensProvider
   ): void {
     const provider = tokensProvider ?? this.tokensProvider;
-    const activeLines = new Set<number>();
 
-    for (let line = startLineNumber; line <= endLineNumber; line++) {
-      activeLines.add(line);
-      let lineEl = this.renderedMap.get(line);
-
-      if (!lineEl) {
-        lineEl = document.createElement('div');
-        lineEl.className = 'mythic-view-line';
-        lineEl.style.height = `${this.viewport.lineHeight}px`;
-        lineEl.style.lineHeight = `${this.viewport.lineHeight}px`;
-        lineEl.style.top = `${this.viewport.getLineTop(line)}px`;
-
-        this.renderLineContent(lineEl, line, buffer, provider);
-        this.container.appendChild(lineEl);
-        this.renderedMap.set(line, lineEl);
-      }
-    }
-
-    // Remove nodes that scrolled outside the visible window
+    // 1. Recycle nodes that scrolled outside the visible window into domPool (+ spans into spanPool)
     for (const [line, el] of this.renderedMap.entries()) {
-      if (!activeLines.has(line)) {
+      if (line < startLineNumber || line > endLineNumber) {
         if (el.parentNode === this.container) {
           this.container.removeChild(el);
         }
+        this.clearLineChildren(el);
         this.renderedMap.delete(line);
+        this.renderedMeta.delete(line);
+        if (this.domPool.length < RenderedLinesCollection.MAX_POOL_SIZE) {
+          this.domPool.push(el);
+        }
+      }
+    }
+
+    // 2. Render lines entering the visible window, reusing pooled DOM elements
+    const heightPx = `${this.viewport.lineHeight}px`;
+    for (let line = startLineNumber; line <= endLineNumber; line++) {
+      let lineEl = this.renderedMap.get(line);
+
+      if (!lineEl) {
+        lineEl = this.domPool.pop();
+        if (!lineEl) {
+          lineEl = document.createElement('div');
+          lineEl.className = 'mythic-view-line';
+        }
+        lineEl.style.height = heightPx;
+        lineEl.style.lineHeight = heightPx;
+        lineEl.style.top = `${this.viewport.getLineTop(line)}px`;
+
+        this.renderLineContent(lineEl, line, buffer, provider, false);
+        this.container.appendChild(lineEl);
+        this.renderedMap.set(line, lineEl);
       }
     }
   }
 
   /**
-   * Force refresh all currently rendered line contents.
+   * Refresh currently rendered line contents (optionally scoped to a line range).
    */
-  refresh(buffer: ITextBuffer | IViewLineDataProvider, tokensProvider?: ILineTokensProvider): void {
+  refresh(
+    buffer: ITextBuffer | IViewLineDataProvider,
+    tokensProvider?: ILineTokensProvider,
+    fromLine?: number,
+    toLine?: number
+  ): void {
     const provider = tokensProvider ?? this.tokensProvider;
+    const hasScope = fromLine !== undefined && toLine !== undefined;
     for (const [line, el] of this.renderedMap.entries()) {
       el.style.top = `${this.viewport.getLineTop(line)}px`;
-      this.renderLineContent(el, line, buffer, provider);
+      if (hasScope && (line < fromLine! || line > toLine!)) {
+        continue;
+      }
+      this.renderLineContent(el, line, buffer, provider, !hasScope);
     }
   }
 
@@ -166,7 +239,7 @@ export class RenderedLinesCollection {
     const lineEl = this.renderedMap.get(line);
     if (lineEl) {
       const provider = tokensProvider ?? this.tokensProvider;
-      this.renderLineContent(lineEl, line, buffer, provider);
+      this.renderLineContent(lineEl, line, buffer, provider, true);
     }
   }
 
@@ -180,6 +253,38 @@ export class RenderedLinesCollection {
       }
     }
     this.renderedMap.clear();
+    this.renderedMeta.clear();
+    this.domPool.length = 0;
+    this.spanPool.length = 0;
+  }
+
+  private clearLineChildren(lineEl: HTMLElement): void {
+    const children = lineEl.childNodes;
+    if (children && children.length > 0) {
+      if (this.spanPool.length < RenderedLinesCollection.MAX_SPAN_POOL_SIZE) {
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i] as any;
+          if (child && (child.nodeType === 1 || typeof child.className === 'string')) {
+            this.spanPool.push(child);
+            if (this.spanPool.length >= RenderedLinesCollection.MAX_SPAN_POOL_SIZE) break;
+          }
+        }
+      }
+      if (typeof (lineEl as any).replaceChildren === 'function') {
+        (lineEl as any).replaceChildren();
+      } else {
+        while (lineEl.childNodes.length > 0) {
+          lineEl.removeChild(lineEl.childNodes[0]);
+        }
+      }
+    }
+  }
+
+  private acquireSpan(className: string, textContent: string): HTMLElement {
+    const span = this.spanPool.pop() ?? document.createElement('span');
+    span.className = className;
+    span.textContent = textContent;
+    return span;
   }
 
   /**
@@ -191,15 +296,10 @@ export class RenderedLinesCollection {
     lineEl: HTMLElement,
     line: number,
     buffer: ITextBuffer | IViewLineDataProvider,
-    provider: ILineTokensProvider | null
+    provider: ILineTokensProvider | null,
+    checkDirty: boolean
   ): void {
     const text = buffer.getLineContent(line);
-
-    // Empty line: non-breaking space for line height preservation
-    if (!text) {
-      lineEl.textContent = '\u00a0';
-      return;
-    }
 
     const tokens = ('getLineTokens' in buffer && typeof (buffer as IViewLineDataProvider).getLineTokens === 'function')
       ? (buffer as IViewLineDataProvider).getLineTokens!(line)
@@ -209,13 +309,80 @@ export class RenderedLinesCollection {
       ? (buffer as IViewLineDataProvider).getInvalidBrackets!(line)
       : this.invalidBracketsMap.get(line);
 
+    if (checkDirty) {
+      const prevMeta = this.renderedMeta.get(line);
+      if (
+        prevMeta &&
+        prevMeta.text === text &&
+        shallowTokensEqual(prevMeta.tokens, tokens) &&
+        shallowBracketsEqual(prevMeta.invalidBrackets, invalidBrackets)
+      ) {
+        return;
+      }
+    }
+
+    this.renderedMeta.set(line, { text, tokens, invalidBrackets });
+
+    // Empty line: non-breaking space for line height preservation
+    if (!text) {
+      this.clearLineChildren(lineEl);
+      lineEl.textContent = '\u00a0';
+      return;
+    }
+
     // Fast path: no tokens and no invalid brackets for this line, render plain text directly
     if ((!tokens || tokens.length === 0) && (!invalidBrackets || invalidBrackets.length === 0)) {
+      this.clearLineChildren(lineEl);
       lineEl.textContent = text;
       return;
     }
 
     const len = text.length;
+
+    // Fast linear path when tokens are sorted/non-overlapping and there are no invalid brackets
+    if (tokens && tokens.length > 0 && (!invalidBrackets || invalidBrackets.length === 0)) {
+      const fragment = document.createDocumentFragment();
+      let cursor = 0;
+      let validLinear = true;
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        const tStart = t.startIndex < 0 ? 0 : (t.startIndex > len ? len : t.startIndex);
+        const tEnd = t.endIndex < 0 ? 0 : (t.endIndex > len ? len : t.endIndex);
+        if (tStart < cursor) {
+          validLinear = false;
+          break;
+        }
+        if (tEnd <= tStart) continue;
+
+        if (tStart > cursor) {
+          fragment.appendChild(document.createTextNode(text.slice(cursor, tStart)));
+        }
+        fragment.appendChild(this.acquireSpan(RenderedLinesCollection.getTokenClassName(t.type), text.slice(tStart, tEnd)));
+        cursor = tEnd;
+      }
+      if (validLinear) {
+        if (cursor < len) {
+          fragment.appendChild(document.createTextNode(text.slice(cursor, len)));
+        }
+        this.clearLineChildren(lineEl);
+        if (typeof (lineEl as any).replaceChildren === 'function') {
+          lineEl.replaceChildren(fragment);
+        } else {
+          lineEl.appendChild(fragment);
+        }
+        return;
+      }
+      // Overlap fallback: return any spans created in partial fragment back to spanPool
+      if (fragment.childNodes) {
+        for (let i = 0; i < fragment.childNodes.length; i++) {
+          const child = fragment.childNodes[i] as any;
+          if (child && (child.nodeType === 1 || typeof child.className === 'string') && this.spanPool.length < RenderedLinesCollection.MAX_SPAN_POOL_SIZE) {
+            this.spanPool.push(child);
+          }
+        }
+      }
+    }
+
     const boundarySet = new Set<number>([0, len]);
 
     if (tokens) {
@@ -269,39 +436,26 @@ export class RenderedLinesCollection {
       }
 
       if (isInvalid || tokenType) {
-        const span = document.createElement('span');
-        const classes: string[] = [];
-
-        if (tokenType) {
-          const sanitizedType = tokenType.replace(/[^a-zA-Z0-9_-]/g, '-');
-          const baseType = sanitizedType.split('-')[0];
-          if (baseType !== sanitizedType) {
-            classes.push(`mtk-${sanitizedType}`, `mythic-token-${sanitizedType}`, `mtk-${baseType}`, `mythic-token-${baseType}`);
-          } else {
-            classes.push(`mtk-${sanitizedType}`, `mythic-token-${sanitizedType}`);
-          }
-        }
+        let className = tokenType ? RenderedLinesCollection.getTokenClassName(tokenType) : '';
 
         if (isInvalid) {
           // Faithfully matches VS Code colorizedBracketPairsDecorationProvider:
           // 'unexpected-closing-bracket' class applied to invalid bracket
-          classes.push('unexpected-closing-bracket', 'mtk-unexpected-closing-bracket');
+          className = className
+            ? `${className} unexpected-closing-bracket mtk-unexpected-closing-bracket`
+            : 'unexpected-closing-bracket mtk-unexpected-closing-bracket';
         }
 
-        span.className = classes.join(' ');
-        span.textContent = sliceText;
-        fragment.appendChild(span);
+        fragment.appendChild(this.acquireSpan(className, sliceText));
       } else {
         fragment.appendChild(document.createTextNode(sliceText));
       }
     }
 
+    this.clearLineChildren(lineEl);
     if (typeof (lineEl as any).replaceChildren === 'function') {
       lineEl.replaceChildren(fragment);
     } else {
-      while (lineEl.childNodes && lineEl.childNodes.length > 0) {
-        lineEl.removeChild(lineEl.childNodes[0]);
-      }
       lineEl.appendChild(fragment);
     }
   }

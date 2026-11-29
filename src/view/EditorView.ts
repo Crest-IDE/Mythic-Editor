@@ -7,8 +7,8 @@
 
 import { ITextBuffer } from '../core/buffer/ITextBuffer';
 import { Position } from '../core/model/Position';
+import { Range } from '../core/model/Range';
 import { Selection } from '../core/model/Selection';
-import { OffsetTransformer } from '../core/model/OffsetTransformer';
 import {
   LineBreaksComputer,
   ModelLineProjection,
@@ -99,7 +99,9 @@ export class EditorView implements IEditorTouchHost {
   private wrappingIndent: WrappingIndent = 'same';
   private wordBreak: WordBreakMode = 'normal';
   private projections: (ModelLineProjection | null)[] = [];
-  private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer(new Uint32Array([1]));
+  private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer([1]);
+  private invalidBracketsTimer: ReturnType<typeof setTimeout> | null = null;
+  private scrollRafId: number | null = null;
 
   private readonly viewLineDataProvider: IViewLineDataProvider = {
     getLineContent: (line: number) => this.getViewLineContent(line),
@@ -198,11 +200,16 @@ export class EditorView implements IEditorTouchHost {
     this.bindEvents();
     this.touchSelectionController = new TouchSelectionController(this);
 
-    // 6. Initial Layout & Render
-    this.maxLineWidth = this.computeMaxLineWidth();
+    // 6. Initial Layout & Render (set dimensions before computing wraps so we only wrap once)
+    const initRect = this.rootElement.getBoundingClientRect();
+    const initWidth = initRect.width || this.rootElement.clientWidth || 800;
+    const initHeight = initRect.height || this.rootElement.clientHeight || 600;
+    this.viewport.setDimensions(initWidth, initHeight);
+    this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
     this.updateInvalidBrackets();
     this.recomputeWraps();
-    this.layout();
+    this.updateCanvasHeight();
+    this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
   }
 
@@ -211,13 +218,17 @@ export class EditorView implements IEditorTouchHost {
   }
 
   setBuffer(newBuffer: ITextBuffer): void {
+    if (this.invalidBracketsTimer !== null) {
+      clearTimeout(this.invalidBracketsTimer);
+      this.invalidBracketsTimer = null;
+    }
     this.buffer = newBuffer;
     this.editStack.clear();
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
     }
-    this.maxLineWidth = this.computeMaxLineWidth();
+    this.maxLineWidth = this.isViewportWrapping() ? 0 : this.computeMaxLineWidth();
     this.viewport.gutterWidth = this.viewport.computeGutterWidth(this.buffer.getLineCount());
     this.gutter.container.style.width = `${this.viewport.gutterWidth}px`;
     this.linesContent.style.left = `${this.viewport.gutterWidth}px`;
@@ -232,8 +243,13 @@ export class EditorView implements IEditorTouchHost {
     this.viewport.scrollLeft = 0;
     this.resolveIndentationOptions();
     this.updateInvalidBrackets();
+    const rect = this.rootElement.getBoundingClientRect();
+    const width = rect.width || this.rootElement.clientWidth || 800;
+    const height = rect.height || this.rootElement.clientHeight || 600;
+    this.viewport.setDimensions(width, height);
     this.recomputeWraps();
-    this.layout();
+    this.updateCanvasHeight();
+    this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
   }
 
@@ -292,6 +308,7 @@ export class EditorView implements IEditorTouchHost {
       }
     }
 
+    const prevLineCount = this.buffer.getLineCount();
     this.editStack.pushStackElement();
 
     for (let line = startLine; line <= endLine; line++) {
@@ -325,8 +342,8 @@ export class EditorView implements IEditorTouchHost {
     }
 
     this.editStack.pushStackElement();
+    this.refreshLines({ startModelLine: startLine, prevLineCount, endModelLineAfter: endLine });
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
@@ -341,19 +358,72 @@ export class EditorView implements IEditorTouchHost {
     return BracketMatching.getInvalidBrackets(this.buffer, undefined, tokensProvider);
   }
 
+  private static readonly SYNC_BRACKET_SCAN_MAX_LINES = 500;
+
   private updateInvalidBrackets(): void {
     const tokensProvider = this.linesCollection.getTokensProvider() ?? undefined;
     const invalidBrackets = BracketMatching.getInvalidBrackets(this.buffer, undefined, tokensProvider);
     this.linesCollection.setInvalidBrackets(invalidBrackets);
   }
 
-  private refreshLines(): void {
+  private scheduleInvalidBracketsUpdate(): void {
+    if (this.buffer.getLineCount() <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      if (this.invalidBracketsTimer !== null) {
+        clearTimeout(this.invalidBracketsTimer);
+        this.invalidBracketsTimer = null;
+      }
+      this.updateInvalidBrackets();
+      return;
+    }
+
+    if (this.invalidBracketsTimer !== null) {
+      clearTimeout(this.invalidBracketsTimer);
+    }
+    this.invalidBracketsTimer = setTimeout(() => {
+      this.invalidBracketsTimer = null;
+      this.updateInvalidBrackets();
+      this.linesCollection.refresh(this.viewLineDataProvider);
+      this.render();
+    }, 60);
+  }
+
+  private refreshLines(editInfo?: {
+    startModelLine: number;
+    prevLineCount: number;
+    endModelLineAfter: number;
+  }): void {
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
     }
-    this.updateInvalidBrackets();
-    this.recomputeWraps();
+
+    if (editInfo) {
+      this.scheduleInvalidBracketsUpdate();
+      const wrapInfo = this.updateWrapsAfterEdit(
+        editInfo.startModelLine,
+        editInfo.prevLineCount,
+        editInfo.endModelLineAfter
+      );
+      if (wrapInfo.singleLineUnchangedWrapCount) {
+        const viewStart = this.wordWrap === 'off'
+          ? editInfo.startModelLine
+          : this.prefixSumComputer.getViewLineNumber(editInfo.startModelLine, 0);
+        const viewLineCount = this.wordWrap === 'off'
+          ? 1
+          : (this.projections[editInfo.startModelLine - 1]?.getViewLineCount() ?? 1);
+        this.linesCollection.refresh(
+          this.viewLineDataProvider,
+          undefined,
+          viewStart,
+          viewStart + viewLineCount - 1
+        );
+        return;
+      }
+    } else {
+      this.updateInvalidBrackets();
+      this.recomputeWraps();
+    }
+
     this.linesCollection.refresh(this.viewLineDataProvider);
   }
 
@@ -407,10 +477,8 @@ export class EditorView implements IEditorTouchHost {
   recomputeWraps(): void {
     const lineCount = this.buffer.getLineCount();
     if (this.wordWrap === 'off') {
-      this.projections = new Array(lineCount).fill(null);
-      const counts = new Uint32Array(lineCount);
-      counts.fill(1);
-      this.prefixSumComputer = new PrefixSumComputer(counts);
+      this.projections = [];
+      this.prefixSumComputer = new PrefixSumComputer([]);
       return;
     }
 
@@ -440,9 +508,83 @@ export class EditorView implements IEditorTouchHost {
     this.prefixSumComputer = new PrefixSumComputer(counts);
   }
 
-  recomputeWrapForLine(lineNumber: number): void {
+  private updateWrapsAfterEdit(
+    startModelLine: number,
+    prevLineCount: number,
+    endModelLineAfter: number
+  ): { singleLineUnchangedWrapCount: boolean } {
+    const currLineCount = this.buffer.getLineCount();
     if (this.wordWrap === 'off') {
-      return;
+      return {
+        singleLineUnchangedWrapCount: currLineCount === prevLineCount && startModelLine === endModelLineAfter
+      };
+    }
+
+    // Fallback to full recompute if internal arrays aren't synchronized
+    if (this.projections.length !== prevLineCount || this.prefixSumComputer.getCount() !== prevLineCount) {
+      this.recomputeWraps();
+      return { singleLineUnchangedWrapCount: false };
+    }
+
+    const lineDelta = currLineCount - prevLineCount;
+    if (lineDelta === 0 && startModelLine === endModelLineAfter) {
+      const changed = this.recomputeWrapForLine(startModelLine);
+      return { singleLineUnchangedWrapCount: !changed };
+    }
+
+    const clampedStart = Math.max(1, Math.min(startModelLine, currLineCount));
+    const clampedEndAfter = Math.max(clampedStart, Math.min(endModelLineAfter, currLineCount));
+    const newAffectedCount = clampedEndAfter - clampedStart + 1;
+    const oldAffectedCount = newAffectedCount - lineDelta;
+
+    if (oldAffectedCount < 1) {
+      this.recomputeWraps();
+      return { singleLineUnchangedWrapCount: false };
+    }
+
+    const wrappingColumn = this.computeWrappingColumn();
+    const newProjections: (ModelLineProjection | null)[] = new Array(newAffectedCount);
+    const newCounts = new Uint32Array(newAffectedCount);
+
+    for (let idx = 0; idx < newAffectedCount; idx++) {
+      const modelLine = clampedStart + idx;
+      const lineText = this.buffer.getLineContent(modelLine);
+      const breakData = LineBreaksComputer.createLineBreaks(
+        modelLine,
+        lineText,
+        this.tabSize,
+        wrappingColumn,
+        this.wrappingIndent,
+        this.wordBreak
+      );
+      if (breakData) {
+        const proj = new ModelLineProjection(breakData);
+        newProjections[idx] = proj;
+        newCounts[idx] = proj.getViewLineCount();
+      } else {
+        newProjections[idx] = null;
+        newCounts[idx] = 1;
+      }
+    }
+
+    const startIdx = clampedStart - 1;
+    this.projections.splice(startIdx, oldAffectedCount, ...newProjections);
+
+    if (oldAffectedCount === newAffectedCount) {
+      for (let idx = 0; idx < newAffectedCount; idx++) {
+        this.prefixSumComputer.setValue(startIdx + idx, newCounts[idx]);
+      }
+    } else {
+      this.prefixSumComputer.removeValues(startIdx, oldAffectedCount);
+      this.prefixSumComputer.insertValues(startIdx, newCounts);
+    }
+
+    return { singleLineUnchangedWrapCount: false };
+  }
+
+  recomputeWrapForLine(lineNumber: number): boolean {
+    if (this.wordWrap === 'off') {
+      return false;
     }
     const lineText = this.buffer.getLineContent(lineNumber);
     const wrappingColumn = this.computeWrappingColumn();
@@ -462,7 +604,7 @@ export class EditorView implements IEditorTouchHost {
     } else {
       this.projections[lineNumber - 1] = null;
     }
-    this.prefixSumComputer.setValue(lineNumber - 1, viewLineCount);
+    return this.prefixSumComputer.setValue(lineNumber - 1, viewLineCount);
   }
 
   getTotalViewLines(): number {
@@ -790,6 +932,11 @@ export class EditorView implements IEditorTouchHost {
       return measuredLeft;
     }
     return this.viewport.getColumnLeft(viewPos.column, viewLineContent);
+  }
+
+  private applySelectionState(newSelection: Selection): void {
+    this.selection = newSelection;
+    this.touchSelectionController?.scheduleUiUpdate();
   }
 
   setSelection(newSelection: Selection): void {
@@ -1134,7 +1281,7 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private bindEvents(): void {
-    // Scroll handling (virtualization trigger)
+    // Scroll handling (virtualization trigger, rAF-coalesced)
     this.scrollContainer.addEventListener('scroll', () => {
       this.viewport.scrollTop = this.scrollContainer.scrollTop;
       if (this.isViewportWrapping()) {
@@ -1145,8 +1292,18 @@ export class EditorView implements IEditorTouchHost {
       } else {
         this.viewport.scrollLeft = this.scrollContainer.scrollLeft;
       }
-      this.render();
-      this.touchSelectionController?.scheduleUiUpdate();
+      if (typeof requestAnimationFrame === 'function') {
+        if (this.scrollRafId === null) {
+          this.scrollRafId = requestAnimationFrame(() => {
+            this.scrollRafId = null;
+            this.render();
+            this.touchSelectionController?.scheduleUiUpdate();
+          });
+        }
+      } else {
+        this.render();
+        this.touchSelectionController?.scheduleUiUpdate();
+      }
     });
 
     // Pointer events for desktop click & selection drag
@@ -1382,26 +1539,50 @@ export class EditorView implements IEditorTouchHost {
 
   // --- Public Undo / Redo API (Monaco Port) ---
   undo(): boolean {
+    const prevLineCount = this.buffer.getLineCount();
+    const prevSingleLine = this.selection.isEmpty() ? this.selection.positionLineNumber : -1;
     const beforeSelection = this.editStack.undo(this.buffer);
     if (!beforeSelection) {
       return false;
     }
-    this.setSelection(beforeSelection);
+    this.applySelectionState(beforeSelection);
+    const currLineCount = this.buffer.getLineCount();
+    const singleLineEdit =
+      prevLineCount === currLineCount &&
+      prevSingleLine !== -1 &&
+      beforeSelection.isEmpty() &&
+      beforeSelection.positionLineNumber === prevSingleLine;
+    this.refreshLines(
+      singleLineEdit
+        ? { startModelLine: prevSingleLine, prevLineCount, endModelLineAfter: prevSingleLine }
+        : undefined
+    );
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
   }
 
   redo(): boolean {
+    const prevLineCount = this.buffer.getLineCount();
+    const prevSingleLine = this.selection.isEmpty() ? this.selection.positionLineNumber : -1;
     const afterSelection = this.editStack.redo(this.buffer);
     if (!afterSelection) {
       return false;
     }
-    this.setSelection(afterSelection);
+    this.applySelectionState(afterSelection);
+    const currLineCount = this.buffer.getLineCount();
+    const singleLineEdit =
+      prevLineCount === currLineCount &&
+      prevSingleLine !== -1 &&
+      afterSelection.isEmpty() &&
+      afterSelection.positionLineNumber === prevSingleLine;
+    this.refreshLines(
+      singleLineEdit
+        ? { startModelLine: prevSingleLine, prevLineCount, endModelLineAfter: prevSingleLine }
+        : undefined
+    );
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
@@ -1418,6 +1599,9 @@ export class EditorView implements IEditorTouchHost {
   // --- Input Handlers ---
   private handleType(text: string): void {
     const beforeSelection = this.selection;
+    const prevLineCount = this.buffer.getLineCount();
+    const startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
+    let endModelLineAfter = startModelLine;
 
     if (!this.selection.isEmpty()) {
       // Monaco Surround Selection Operation: wrap selection with matching pair
@@ -1431,12 +1615,13 @@ export class EditorView implements IEditorTouchHost {
           const startPos = this.buffer.getPositionAt(startOffset + text.length);
           const endPos = this.buffer.getPositionAt(startOffset + text.length + selectedText.length);
           const newSelection = new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column);
-          this.setSelection(newSelection);
+          endModelLineAfter = endPos.lineNumber;
+          this.applySelectionState(newSelection);
           this.editStack.pushStackElement();
           this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, surrounded));
           this.editStack.pushStackElement();
+          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
           this.updateCanvasHeight();
-          this.refreshLines();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
           return;
@@ -1449,7 +1634,8 @@ export class EditorView implements IEditorTouchHost {
       this.buffer.applyEdit(this.selection, text);
       const newPos = this.buffer.getPositionAt(startOffset + text.length);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-      this.setSelection(newSelection);
+      endModelLineAfter = newPos.lineNumber;
+      this.applySelectionState(newSelection);
       this.editStack.pushStackElement();
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, text));
     } else {
@@ -1474,10 +1660,11 @@ export class EditorView implements IEditorTouchHost {
           this.buffer.insert(offset, insertText);
           const newPos = this.buffer.getPositionAt(offset + text.length);
           const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-          this.setSelection(newSelection);
+          endModelLineAfter = newPos.lineNumber;
+          this.applySelectionState(newSelection);
           this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset, '', offset, insertText));
+          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
           this.updateCanvasHeight();
-          this.refreshLines();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
           return;
@@ -1489,17 +1676,21 @@ export class EditorView implements IEditorTouchHost {
       this.buffer.insert(offset, text);
       const newPos = this.buffer.getPositionAt(offset + text.length);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-      this.setSelection(newSelection);
+      endModelLineAfter = newPos.lineNumber;
+      this.applySelectionState(newSelection);
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset, '', offset, text));
     }
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
   }
 
   public handleDeleteBackward(): void {
     const beforeSelection = this.selection;
+    const prevLineCount = this.buffer.getLineCount();
+    let startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
+    let endModelLineAfter = startModelLine;
 
     if (!this.selection.isEmpty()) {
       const startOffset = this.buffer.getOffsetAt(this.selection.getStartPosition());
@@ -1507,53 +1698,65 @@ export class EditorView implements IEditorTouchHost {
       this.buffer.deleteRange(this.selection);
       const newPos = this.buffer.getPositionAt(startOffset);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-      this.setSelection(newSelection);
+      startModelLine = newPos.lineNumber;
+      endModelLineAfter = newPos.lineNumber;
+      this.applySelectionState(newSelection);
       this.editStack.pushStackElement();
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, ''));
     } else {
       const pos = this.selection.getPosition();
       const offset = this.buffer.getOffsetAt(pos);
-      if (offset > 0) {
-        const lineContent = this.buffer.getLineContent(pos.lineNumber);
-        const charBefore = pos.column > 1 ? lineContent.charAt(pos.column - 2) : '';
-        const charAfter = pos.column <= lineContent.length ? lineContent.charAt(pos.column - 1) : '';
-
-        // Monaco Auto Closing Pair Delete: delete both brackets when cursor is between them
-        if (AutoClosingPairs.shouldAutoDeletePair(charBefore, charAfter)) {
-          const deletedText = charBefore + charAfter;
-          this.buffer.delete(offset - 1, 2);
-          const newPos = this.buffer.getPositionAt(offset - 1);
-          const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-          this.setSelection(newSelection);
-          this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset - 1, deletedText, offset - 1, ''));
-          this.updateCanvasHeight();
-          this.refreshLines();
-          this.render();
-          this.options.onDidChangeContent?.(this.buffer);
-          return;
-        }
-
-        const fullText = this.buffer.getText();
-        let deleteCount = 1;
-        if (pos.column > 1) {
-          const prevCol = CursorColumns.prevGraphemeBoundary(lineContent, pos.column);
-          deleteCount = Math.max(1, pos.column - prevCol);
-        } else {
-          const adjustedOffset = OffsetTransformer.adjustSurrogateOffset(fullText, offset - 1);
-          deleteCount = Math.max(1, offset - adjustedOffset);
-        }
-        const adjustedOffset = offset - deleteCount;
-        const deletedText = fullText.substring(adjustedOffset, offset);
-
-        this.buffer.delete(adjustedOffset, deleteCount);
-        const newPos = this.buffer.getPositionAt(adjustedOffset);
-        const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-        this.setSelection(newSelection);
-        this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(adjustedOffset, deletedText, adjustedOffset, ''));
+      if (offset <= 0) {
+        return;
       }
+
+      const lineContent = this.buffer.getLineContent(pos.lineNumber);
+      const charBefore = pos.column > 1 ? lineContent.charAt(pos.column - 2) : '';
+      const charAfter = pos.column <= lineContent.length ? lineContent.charAt(pos.column - 1) : '';
+
+      // Monaco Auto Closing Pair Delete: delete both brackets when cursor is between them
+      if (AutoClosingPairs.shouldAutoDeletePair(charBefore, charAfter)) {
+        const deletedText = charBefore + charAfter;
+        this.buffer.delete(offset - 1, 2);
+        const newPos = this.buffer.getPositionAt(offset - 1);
+        const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
+        startModelLine = newPos.lineNumber;
+        endModelLineAfter = newPos.lineNumber;
+        this.applySelectionState(newSelection);
+        this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset - 1, deletedText, offset - 1, ''));
+        this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+        this.updateCanvasHeight();
+        this.render();
+        this.options.onDidChangeContent?.(this.buffer);
+        return;
+      }
+
+      let deleteCount = 1;
+      let deletedText = '';
+      if (pos.column > 1) {
+        const prevCol = CursorColumns.prevGraphemeBoundary(lineContent, pos.column);
+        deleteCount = Math.max(1, pos.column - prevCol);
+        const endCharIdx = pos.column - 1;
+        deletedText = lineContent.substring(endCharIdx - deleteCount, endCharIdx);
+      } else {
+        // Deleting EOL across line boundary without copying whole document
+        const prevLine = pos.lineNumber - 1;
+        const prevLineLen = this.buffer.getLineLength(prevLine);
+        deletedText = this.buffer.getValueInRange(new Range(prevLine, prevLineLen + 1, pos.lineNumber, 1));
+        deleteCount = Math.max(1, deletedText.length);
+      }
+      const adjustedOffset = offset - deleteCount;
+
+      this.buffer.delete(adjustedOffset, deleteCount);
+      const newPos = this.buffer.getPositionAt(adjustedOffset);
+      const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
+      startModelLine = newPos.lineNumber;
+      endModelLineAfter = newPos.lineNumber;
+      this.applySelectionState(newSelection);
+      this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(adjustedOffset, deletedText, adjustedOffset, ''));
     }
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
   }
@@ -1561,24 +1764,40 @@ export class EditorView implements IEditorTouchHost {
   private handleDeleteForward(): void {
     if (!this.selection.isEmpty()) {
       this.handleDeleteBackward();
+      return;
+    }
+
+    const beforeSelection = this.selection;
+    const pos = this.selection.getPosition();
+    const offset = this.buffer.getOffsetAt(pos);
+    if (offset >= this.buffer.getLength()) {
+      return;
+    }
+
+    const prevLineCount = this.buffer.getLineCount();
+    const lineContent = this.buffer.getLineContent(pos.lineNumber);
+    let deleteCount = 1;
+    let deletedText = '';
+    if (pos.column <= lineContent.length) {
+      const nextCol = CursorColumns.nextGraphemeBoundary(lineContent, pos.column);
+      deleteCount = Math.max(1, nextCol - pos.column);
+      deletedText = lineContent.substring(pos.column - 1, pos.column - 1 + deleteCount);
     } else {
-      const beforeSelection = this.selection;
-      const pos = this.selection.getPosition();
-      const offset = this.buffer.getOffsetAt(pos);
-      if (offset < this.buffer.getLength()) {
-        const lineContent = this.buffer.getLineContent(pos.lineNumber);
-        let deleteCount = 1;
-        if (pos.column <= lineContent.length) {
-          const nextCol = CursorColumns.nextGraphemeBoundary(lineContent, pos.column);
-          deleteCount = Math.max(1, nextCol - pos.column);
-        }
-        const deletedText = this.buffer.getText().substring(offset, offset + deleteCount);
-        this.buffer.delete(offset, deleteCount);
-        this.editStack.pushEdit(beforeSelection, beforeSelection, new TextChange(offset, deletedText, offset, ''));
+      const nextLine = pos.lineNumber + 1;
+      if (nextLine <= prevLineCount) {
+        deletedText = this.buffer.getValueInRange(new Range(pos.lineNumber, pos.column, nextLine, 1));
+        deleteCount = Math.max(1, deletedText.length);
       }
     }
+    this.buffer.delete(offset, deleteCount);
+    this.editStack.pushEdit(beforeSelection, beforeSelection, new TextChange(offset, deletedText, offset, ''));
+
+    this.refreshLines({
+      startModelLine: pos.lineNumber,
+      prevLineCount,
+      endModelLineAfter: pos.lineNumber
+    });
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
   }
@@ -1586,6 +1805,8 @@ export class EditorView implements IEditorTouchHost {
   private handleEnter(): void {
     this.editStack.pushStackElement();
     const beforeSelection = this.selection;
+    const prevLineCount = this.buffer.getLineCount();
+    const startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
 
     // 1. If selection is not empty, delete the selected range first
     if (!this.selection.isEmpty()) {
@@ -1618,7 +1839,11 @@ export class EditorView implements IEditorTouchHost {
 
     let replacedText = '';
     if (totalDeleteCount > 0) {
-      replacedText = this.buffer.getText().substring(editOffset, editOffset + totalDeleteCount);
+      const delStart = this.buffer.getPositionAt(editOffset);
+      const delEnd = this.buffer.getPositionAt(editOffset + totalDeleteCount);
+      replacedText = this.buffer.getValueInRange(
+        new Range(delStart.lineNumber, delStart.column, delEnd.lineNumber, delEnd.column)
+      );
       this.buffer.delete(editOffset, totalDeleteCount);
     }
 
@@ -1628,7 +1853,7 @@ export class EditorView implements IEditorTouchHost {
     const newCursorOffset = editOffset + enterResult.cursorOffset;
     const newPos = this.buffer.getPositionAt(newCursorOffset);
     const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
-    this.setSelection(newSelection);
+    this.applySelectionState(newSelection);
 
     this.editStack.pushEdit(
       beforeSelection,
@@ -1637,8 +1862,8 @@ export class EditorView implements IEditorTouchHost {
     );
     this.editStack.pushStackElement();
 
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter: newPos.lineNumber });
     this.updateCanvasHeight();
-    this.refreshLines();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
   }

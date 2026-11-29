@@ -244,6 +244,22 @@ export function createLineBreaks(
   }
 
   const len = lineText.length;
+  // Fast path: if character count <= wrappingColumn and line contains no tabs or wide chars,
+  // visible width equals len and cannot exceed wrappingColumn.
+  if (len <= wrappingColumn) {
+    let hasTabOrWide = false;
+    for (let i = 0; i < len; i++) {
+      const code = lineText.charCodeAt(i);
+      if (code === 9 || code >= 0x1100) {
+        hasTabOrWide = true;
+        break;
+      }
+    }
+    if (!hasTabOrWide) {
+      return null;
+    }
+  }
+
   const isKeepAll = wordBreak === 'keepAll';
   const wrappedTextIndentLength = computeWrappedTextIndentLength(lineText, tabSize, wrappingColumn, wrappingIndent);
   const wrappedLineBreakColumn = Math.max(1, wrappingColumn - wrappedTextIndentLength);

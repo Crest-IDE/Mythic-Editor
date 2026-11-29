@@ -38,10 +38,14 @@ interface ICachedGuideRow {
 }
 
 export class ViewIndentGuides {
+  private static readonly MAX_POOL_SIZE = 128;
+
   readonly container: HTMLElement;
   private readonly viewport: Viewport;
   private options: Required<IGuidesOptions>;
   private lineRows: Map<number, ICachedGuideRow> = new Map();
+  private rowPoolBySig: Map<string, ICachedGuideRow[]> = new Map();
+  private rowPoolCount: number = 0;
   private lastActiveGuide: IActiveIndentGuideInfo | null = null;
 
   constructor(viewport: Viewport, options: IGuidesOptions = {}) {
@@ -130,6 +134,17 @@ export class ViewIndentGuides {
       this.lastActiveGuide = null;
     }
 
+    // Recycle rows outside the visible range into rowPoolBySig first
+    for (const [line, cached] of this.lineRows.entries()) {
+      if (line < clampedStart || line > clampedEnd) {
+        if (cached.rowEl.parentNode === this.container) {
+          this.container.removeChild(cached.rowEl);
+        }
+        this.lineRows.delete(line);
+        this.pushToPool(cached);
+      }
+    }
+
     const activeLines = new Set<number>();
 
     for (let lineNumber = clampedStart; lineNumber <= clampedEnd; lineNumber++) {
@@ -157,47 +172,83 @@ export class ViewIndentGuides {
       const height = this.viewport.lineHeight;
       const signature = `${visibleGuidesCount}|${activeLvlOnLine}|${indentSize}|${spaceWidth}`;
 
-      const cached = this.lineRows.get(lineNumber);
+      let cached = this.lineRows.get(lineNumber);
       if (!cached) {
-        const rowEl = document.createElement('div');
-        rowEl.className = 'mythic-indent-guide-row';
-        rowEl.style.top = `${top}px`;
-        rowEl.style.height = `${height}px`;
+        cached = this.popFromPool(signature);
 
-        const guideNodes = this.createGuideElements(visibleGuidesCount, activeLvlOnLine, indentSize, spaceWidth);
-        for (const node of guideNodes) {
-          rowEl.appendChild(node);
+        if (cached) {
+          cached.rowEl.style.top = `${top}px`;
+          cached.rowEl.style.height = `${height}px`;
+          if (cached.signature !== signature) {
+            const guideNodes = this.createGuideElements(visibleGuidesCount, activeLvlOnLine, indentSize, spaceWidth);
+            this.replaceRowChildren(cached.rowEl, guideNodes);
+            cached.signature = signature;
+          }
+        } else {
+          const rowEl = document.createElement('div');
+          rowEl.className = 'mythic-indent-guide-row';
+          rowEl.style.top = `${top}px`;
+          rowEl.style.height = `${height}px`;
+
+          const guideNodes = this.createGuideElements(visibleGuidesCount, activeLvlOnLine, indentSize, spaceWidth);
+          for (const node of guideNodes) {
+            rowEl.appendChild(node);
+          }
+          cached = { rowEl, signature };
         }
 
-        this.container.appendChild(rowEl);
-        this.lineRows.set(lineNumber, { rowEl, signature });
+        this.container.appendChild(cached.rowEl);
+        this.lineRows.set(lineNumber, cached);
       } else {
         cached.rowEl.style.top = `${top}px`;
         cached.rowEl.style.height = `${height}px`;
 
         if (cached.signature !== signature) {
           const guideNodes = this.createGuideElements(visibleGuidesCount, activeLvlOnLine, indentSize, spaceWidth);
-          if (typeof cached.rowEl.replaceChildren === 'function') {
-            cached.rowEl.replaceChildren(...guideNodes);
-          } else {
-            for (const node of guideNodes) {
-              cached.rowEl.appendChild(node);
-            }
-          }
+          this.replaceRowChildren(cached.rowEl, guideNodes);
           cached.signature = signature;
         }
       }
     }
 
-    // Prune rows that are outside the visible range or no longer have guides
+    // Prune remaining visible-range rows that no longer have guides
     for (const [line, cached] of this.lineRows.entries()) {
       if (!activeLines.has(line)) {
         if (cached.rowEl.parentNode === this.container) {
           this.container.removeChild(cached.rowEl);
         }
         this.lineRows.delete(line);
+        this.pushToPool(cached);
       }
     }
+  }
+
+  private pushToPool(cached: ICachedGuideRow): void {
+    if (this.rowPoolCount >= ViewIndentGuides.MAX_POOL_SIZE) {
+      return;
+    }
+    let bucket = this.rowPoolBySig.get(cached.signature);
+    if (!bucket) {
+      bucket = [];
+      this.rowPoolBySig.set(cached.signature, bucket);
+    }
+    bucket.push(cached);
+    this.rowPoolCount++;
+  }
+
+  private popFromPool(signature: string): ICachedGuideRow | undefined {
+    const exactBucket = this.rowPoolBySig.get(signature);
+    if (exactBucket && exactBucket.length > 0) {
+      this.rowPoolCount--;
+      return exactBucket.pop();
+    }
+    for (const bucket of this.rowPoolBySig.values()) {
+      if (bucket.length > 0) {
+        this.rowPoolCount--;
+        return bucket.pop();
+      }
+    }
+    return undefined;
   }
 
   private countVisibleGuides(
@@ -215,6 +266,19 @@ export class ViewIndentGuides {
       count++;
     }
     return count;
+  }
+
+  private replaceRowChildren(rowEl: HTMLElement, guideNodes: HTMLElement[]): void {
+    if (typeof rowEl.replaceChildren === 'function') {
+      rowEl.replaceChildren(...guideNodes);
+    } else {
+      while (rowEl.childNodes && rowEl.childNodes.length > 0) {
+        rowEl.removeChild(rowEl.childNodes[0]);
+      }
+      for (const node of guideNodes) {
+        rowEl.appendChild(node);
+      }
+    }
   }
 
   private createGuideElements(
@@ -248,6 +312,8 @@ export class ViewIndentGuides {
 
   flush(): void {
     this.clear();
+    this.rowPoolBySig.clear();
+    this.rowPoolCount = 0;
     this.lastActiveGuide = null;
   }
 }
