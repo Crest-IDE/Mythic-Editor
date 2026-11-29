@@ -19,6 +19,7 @@ import {
 import { FontMetrics, IFontMetrics } from './FontMetrics';
 import { Viewport } from './Viewport';
 import { RenderedLinesCollection, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
+import type { ITreeSitterEdit } from '../syntax/TreeSitterHighlighter';
 import { ViewGutter } from './ViewGutter';
 import { ViewCursor } from './ViewCursor';
 import { ViewSelection } from './ViewSelection';
@@ -309,6 +310,7 @@ export class EditorView implements IEditorTouchHost {
     }
 
     const prevLineCount = this.buffer.getLineCount();
+    const treeEdits: ITreeSitterEdit[] = [];
     this.editStack.pushStackElement();
 
     for (let line = startLine; line <= endLine; line++) {
@@ -321,6 +323,15 @@ export class EditorView implements IEditorTouchHost {
         if (match) {
           const deleteLen = match[0].length - match[1].length;
           const deleteOffset = startOffset + match[1].length;
+          const col = match[1].length;
+          treeEdits.push({
+            startIndex: deleteOffset,
+            oldEndIndex: deleteOffset + deleteLen,
+            newEndIndex: deleteOffset,
+            startPosition: { row: line - 1, column: col },
+            oldEndPosition: { row: line - 1, column: col + deleteLen },
+            newEndPosition: { row: line - 1, column: col }
+          });
           this.buffer.delete(deleteOffset, deleteLen);
           this.editStack.pushEdit(
             this.selection,
@@ -332,6 +343,14 @@ export class EditorView implements IEditorTouchHost {
         const match = content.match(/^(\s*)/);
         const indentLen = match ? match[1].length : 0;
         const insertOffset = startOffset + indentLen;
+        treeEdits.push({
+          startIndex: insertOffset,
+          oldEndIndex: insertOffset,
+          newEndIndex: insertOffset + prefix.length,
+          startPosition: { row: line - 1, column: indentLen },
+          oldEndPosition: { row: line - 1, column: indentLen },
+          newEndPosition: { row: line - 1, column: indentLen + prefix.length }
+        });
         this.buffer.insert(insertOffset, prefix);
         this.editStack.pushEdit(
           this.selection,
@@ -342,7 +361,7 @@ export class EditorView implements IEditorTouchHost {
     }
 
     this.editStack.pushStackElement();
-    this.refreshLines({ startModelLine: startLine, prevLineCount, endModelLineAfter: endLine });
+    this.refreshLines({ startModelLine: startLine, prevLineCount, endModelLineAfter: endLine, treeEdits });
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -353,16 +372,34 @@ export class EditorView implements IEditorTouchHost {
     return this.linesCollection.getTokensProvider();
   }
 
+  private getBracketSearchTokenProvider(): ILineTokensProvider | undefined {
+    const provider = this.linesCollection.getTokensProvider();
+    if (!provider) return undefined;
+    if (typeof provider.getLineTokensIfCached === 'function') {
+      const fn = provider.getLineTokensIfCached.bind(provider);
+      return { getLineTokens: fn };
+    }
+    return provider;
+  }
+
   getInvalidBrackets(): IInvalidBracket[] {
-    const tokensProvider = this.linesCollection.getTokensProvider() ?? undefined;
-    return BracketMatching.getInvalidBrackets(this.buffer, undefined, tokensProvider);
+    const provider = this.linesCollection.getTokensProvider();
+    const lineCount = this.buffer.getLineCount();
+    if (provider && typeof provider.prepareViewport === 'function' && lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      provider.prepareViewport(1, lineCount);
+    }
+    return BracketMatching.getInvalidBrackets(this.buffer, undefined, this.getBracketSearchTokenProvider());
   }
 
   private static readonly SYNC_BRACKET_SCAN_MAX_LINES = 500;
 
   private updateInvalidBrackets(): void {
-    const tokensProvider = this.linesCollection.getTokensProvider() ?? undefined;
-    const invalidBrackets = BracketMatching.getInvalidBrackets(this.buffer, undefined, tokensProvider);
+    const provider = this.linesCollection.getTokensProvider();
+    const lineCount = this.buffer.getLineCount();
+    if (provider && typeof provider.prepareViewport === 'function' && lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+      provider.prepareViewport(1, lineCount);
+    }
+    const invalidBrackets = BracketMatching.getInvalidBrackets(this.buffer, undefined, this.getBracketSearchTokenProvider());
     this.linesCollection.setInvalidBrackets(invalidBrackets);
   }
 
@@ -391,10 +428,11 @@ export class EditorView implements IEditorTouchHost {
     startModelLine: number;
     prevLineCount: number;
     endModelLineAfter: number;
+    treeEdits?: ITreeSitterEdit | ITreeSitterEdit[];
   }): void {
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
-      (provider as any).update(this.buffer);
+      (provider as any).update(this.buffer, editInfo?.treeEdits);
     }
 
     if (editInfo) {
@@ -404,6 +442,14 @@ export class EditorView implements IEditorTouchHost {
         editInfo.prevLineCount,
         editInfo.endModelLineAfter
       );
+      // Ensure visible lines are tokenized before refreshing rendered DOM lines
+      if (provider && typeof provider.prepareViewport === 'function') {
+        const totalViewLines = this.getTotalViewLines();
+        const visible = this.viewport.getVisibleLines(totalViewLines);
+        const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+        const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+        provider.prepareViewport(startModel, endModel);
+      }
       if (wrapInfo.singleLineUnchangedWrapCount) {
         const viewStart = this.wordWrap === 'off'
           ? editInfo.startModelLine
@@ -422,6 +468,13 @@ export class EditorView implements IEditorTouchHost {
     } else {
       this.updateInvalidBrackets();
       this.recomputeWraps();
+      if (provider && typeof provider.prepareViewport === 'function') {
+        const totalViewLines = this.getTotalViewLines();
+        const visible = this.viewport.getVisibleLines(totalViewLines);
+        const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+        const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+        provider.prepareViewport(startModel, endModel);
+      }
     }
 
     this.linesCollection.refresh(this.viewLineDataProvider);
@@ -1226,9 +1279,17 @@ export class EditorView implements IEditorTouchHost {
     }
   }
 
-  render(): void {
+  render(scrollOnly: boolean = false): void {
     const totalViewLines = this.getTotalViewLines();
     const visible = this.viewport.getVisibleLines(totalViewLines);
+
+    // Lazily query syntax tokens only for the visible model line range (+ overscan)
+    const provider = this.linesCollection.getTokensProvider();
+    if (provider && typeof provider.prepareViewport === 'function') {
+      const startModel = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+      const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+      provider.prepareViewport(startModel, endModel);
+    }
 
     // Track dynamic max line width from visible lines (mirroring Monaco viewLines._ensureMaxLineWidth)
     if (this.wordWrap === 'off') {
@@ -1250,8 +1311,6 @@ export class EditorView implements IEditorTouchHost {
 
     const pos = this.selection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
-    const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
-    const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
 
     this.gutter.update(
       visible.startLineNumber,
@@ -1262,6 +1321,15 @@ export class EditorView implements IEditorTouchHost {
         return loc.outputLineIndex === 0 ? String(loc.modelLineNumber) : '';
       }
     );
+
+    this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
+
+    if (scrollOnly) {
+      return;
+    }
+
+    const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+    const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
 
     const viewSelection = this.convertModelRangeToViewRange(this.selection);
     this.selectionOverlay.update(
@@ -1276,7 +1344,6 @@ export class EditorView implements IEditorTouchHost {
     const isWrapping = this.isViewportWrapping();
     const highlightWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
     this.lineHighlight.updateWidth(highlightWidth);
-    this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
   }
 
@@ -1296,12 +1363,12 @@ export class EditorView implements IEditorTouchHost {
         if (this.scrollRafId === null) {
           this.scrollRafId = requestAnimationFrame(() => {
             this.scrollRafId = null;
-            this.render();
+            this.render(true);
             this.touchSelectionController?.scheduleUiUpdate();
           });
         }
       } else {
-        this.render();
+        this.render(true);
         this.touchSelectionController?.scheduleUiUpdate();
       }
     });
@@ -1466,7 +1533,7 @@ export class EditorView implements IEditorTouchHost {
   matchBracket(position?: Position): BracketMatch | null {
     const pos = position ?? this.selection.getPosition();
     const brackets = LanguageConfigurationRegistry.getInstance().getBrackets(this.languageId);
-    const tokensProvider = this.linesCollection.getTokensProvider() ?? undefined;
+    const tokensProvider = this.getBracketSearchTokenProvider();
 
     // 1. Direct bracket match (when cursor is on or adjacent to bracket)
     let match = BracketMatching.matchBracket(
@@ -1600,27 +1667,42 @@ export class EditorView implements IEditorTouchHost {
   private handleType(text: string): void {
     const beforeSelection = this.selection;
     const prevLineCount = this.buffer.getLineCount();
+    const prevDocLength = this.buffer.getLength();
     const startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
     let endModelLineAfter = startModelLine;
+    let treeEdit: ITreeSitterEdit | undefined;
 
     if (!this.selection.isEmpty()) {
+      const selStart = this.selection.getStartPosition();
+      const selEnd = this.selection.getEndPosition();
+
       // Monaco Surround Selection Operation: wrap selection with matching pair
       if (text.length === 1) {
         const selectedText = this.buffer.getValueInRange(this.selection);
         const closeChar = AutoClosingPairs.shouldSurround(text, selectedText);
         if (closeChar) {
-          const startOffset = this.buffer.getOffsetAt(this.selection.getStartPosition());
+          const startOffset = this.buffer.getOffsetAt(selStart);
           const surrounded = text + selectedText + closeChar;
           this.buffer.applyEdit(this.selection, surrounded);
+          const insertedLen = this.buffer.getLength() - prevDocLength + selectedText.length;
           const startPos = this.buffer.getPositionAt(startOffset + text.length);
           const endPos = this.buffer.getPositionAt(startOffset + text.length + selectedText.length);
+          const editEndPos = this.buffer.getPositionAt(startOffset + insertedLen);
           const newSelection = new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column);
           endModelLineAfter = endPos.lineNumber;
+          treeEdit = {
+            startIndex: startOffset,
+            oldEndIndex: startOffset + selectedText.length,
+            newEndIndex: startOffset + insertedLen,
+            startPosition: { row: selStart.lineNumber - 1, column: selStart.column - 1 },
+            oldEndPosition: { row: selEnd.lineNumber - 1, column: selEnd.column - 1 },
+            newEndPosition: { row: editEndPos.lineNumber - 1, column: editEndPos.column - 1 }
+          };
           this.applySelectionState(newSelection);
           this.editStack.pushStackElement();
           this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, surrounded));
           this.editStack.pushStackElement();
-          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
           this.updateCanvasHeight();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
@@ -1630,11 +1712,20 @@ export class EditorView implements IEditorTouchHost {
 
       // Replace active selection
       const selectedText = this.buffer.getValueInRange(this.selection);
-      const startOffset = this.buffer.getOffsetAt(this.selection.getStartPosition());
+      const startOffset = this.buffer.getOffsetAt(selStart);
       this.buffer.applyEdit(this.selection, text);
-      const newPos = this.buffer.getPositionAt(startOffset + text.length);
+      const insertedLen = this.buffer.getLength() - prevDocLength + selectedText.length;
+      const newPos = this.buffer.getPositionAt(startOffset + insertedLen);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       endModelLineAfter = newPos.lineNumber;
+      treeEdit = {
+        startIndex: startOffset,
+        oldEndIndex: startOffset + selectedText.length,
+        newEndIndex: startOffset + insertedLen,
+        startPosition: { row: selStart.lineNumber - 1, column: selStart.column - 1 },
+        oldEndPosition: { row: selEnd.lineNumber - 1, column: selEnd.column - 1 },
+        newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+      };
       this.applySelectionState(newSelection);
       this.editStack.pushStackElement();
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, text));
@@ -1659,11 +1750,20 @@ export class EditorView implements IEditorTouchHost {
           const insertText = text + closeChar;
           this.buffer.insert(offset, insertText);
           const newPos = this.buffer.getPositionAt(offset + text.length);
+          const editEndPos = this.buffer.getPositionAt(offset + insertText.length);
           const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
           endModelLineAfter = newPos.lineNumber;
+          treeEdit = {
+            startIndex: offset,
+            oldEndIndex: offset,
+            newEndIndex: offset + insertText.length,
+            startPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+            oldEndPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+            newEndPosition: { row: editEndPos.lineNumber - 1, column: editEndPos.column - 1 }
+          };
           this.applySelectionState(newSelection);
           this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset, '', offset, insertText));
-          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+          this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
           this.updateCanvasHeight();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
@@ -1674,13 +1774,22 @@ export class EditorView implements IEditorTouchHost {
       // Normal insert
       const offset = this.buffer.getOffsetAt(pos);
       this.buffer.insert(offset, text);
-      const newPos = this.buffer.getPositionAt(offset + text.length);
+      const insertedLen = this.buffer.getLength() - prevDocLength;
+      const newPos = this.buffer.getPositionAt(offset + insertedLen);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       endModelLineAfter = newPos.lineNumber;
+      treeEdit = {
+        startIndex: offset,
+        oldEndIndex: offset,
+        newEndIndex: offset + insertedLen,
+        startPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+        oldEndPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+        newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+      };
       this.applySelectionState(newSelection);
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset, '', offset, text));
     }
-    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -1691,15 +1800,26 @@ export class EditorView implements IEditorTouchHost {
     const prevLineCount = this.buffer.getLineCount();
     let startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
     let endModelLineAfter = startModelLine;
+    let treeEdit: ITreeSitterEdit | undefined;
 
     if (!this.selection.isEmpty()) {
-      const startOffset = this.buffer.getOffsetAt(this.selection.getStartPosition());
+      const selStart = this.selection.getStartPosition();
+      const selEnd = this.selection.getEndPosition();
+      const startOffset = this.buffer.getOffsetAt(selStart);
       const selectedText = this.buffer.getValueInRange(this.selection);
       this.buffer.deleteRange(this.selection);
       const newPos = this.buffer.getPositionAt(startOffset);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       startModelLine = newPos.lineNumber;
       endModelLineAfter = newPos.lineNumber;
+      treeEdit = {
+        startIndex: startOffset,
+        oldEndIndex: startOffset + selectedText.length,
+        newEndIndex: startOffset,
+        startPosition: { row: selStart.lineNumber - 1, column: selStart.column - 1 },
+        oldEndPosition: { row: selEnd.lineNumber - 1, column: selEnd.column - 1 },
+        newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+      };
       this.applySelectionState(newSelection);
       this.editStack.pushStackElement();
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(startOffset, selectedText, startOffset, ''));
@@ -1722,9 +1842,17 @@ export class EditorView implements IEditorTouchHost {
         const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
         startModelLine = newPos.lineNumber;
         endModelLineAfter = newPos.lineNumber;
+        treeEdit = {
+          startIndex: offset - 1,
+          oldEndIndex: offset + 1,
+          newEndIndex: offset - 1,
+          startPosition: { row: pos.lineNumber - 1, column: pos.column - 2 },
+          oldEndPosition: { row: pos.lineNumber - 1, column: pos.column },
+          newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+        };
         this.applySelectionState(newSelection);
         this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(offset - 1, deletedText, offset - 1, ''));
-        this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+        this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
         this.updateCanvasHeight();
         this.render();
         this.options.onDidChangeContent?.(this.buffer);
@@ -1752,10 +1880,18 @@ export class EditorView implements IEditorTouchHost {
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       startModelLine = newPos.lineNumber;
       endModelLineAfter = newPos.lineNumber;
+      treeEdit = {
+        startIndex: adjustedOffset,
+        oldEndIndex: offset,
+        newEndIndex: adjustedOffset,
+        startPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 },
+        oldEndPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+        newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+      };
       this.applySelectionState(newSelection);
       this.editStack.pushEdit(beforeSelection, newSelection, new TextChange(adjustedOffset, deletedText, adjustedOffset, ''));
     }
-    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter });
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -1789,13 +1925,23 @@ export class EditorView implements IEditorTouchHost {
         deleteCount = Math.max(1, deletedText.length);
       }
     }
+    const oldEndPos = this.buffer.getPositionAt(offset + deleteCount);
     this.buffer.delete(offset, deleteCount);
+    const treeEdit: ITreeSitterEdit = {
+      startIndex: offset,
+      oldEndIndex: offset + deleteCount,
+      newEndIndex: offset,
+      startPosition: { row: pos.lineNumber - 1, column: pos.column - 1 },
+      oldEndPosition: { row: oldEndPos.lineNumber - 1, column: oldEndPos.column - 1 },
+      newEndPosition: { row: pos.lineNumber - 1, column: pos.column - 1 }
+    };
     this.editStack.pushEdit(beforeSelection, beforeSelection, new TextChange(offset, deletedText, offset, ''));
 
     this.refreshLines({
       startModelLine: pos.lineNumber,
       prevLineCount,
-      endModelLineAfter: pos.lineNumber
+      endModelLineAfter: pos.lineNumber,
+      treeEdits: treeEdit
     });
     this.updateCanvasHeight();
     this.render();
@@ -1807,13 +1953,24 @@ export class EditorView implements IEditorTouchHost {
     const beforeSelection = this.selection;
     const prevLineCount = this.buffer.getLineCount();
     const startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
+    const treeEdits: ITreeSitterEdit[] = [];
 
     // 1. If selection is not empty, delete the selected range first
     if (!this.selection.isEmpty()) {
-      const startOffset = this.buffer.getOffsetAt(this.selection.getStartPosition());
+      const selStart = this.selection.getStartPosition();
+      const selEnd = this.selection.getEndPosition();
+      const startOffset = this.buffer.getOffsetAt(selStart);
       const selectedText = this.buffer.getValueInRange(this.selection);
       this.buffer.deleteRange(this.selection);
       const newPos = this.buffer.getPositionAt(startOffset);
+      treeEdits.push({
+        startIndex: startOffset,
+        oldEndIndex: startOffset + selectedText.length,
+        newEndIndex: startOffset,
+        startPosition: { row: selStart.lineNumber - 1, column: selStart.column - 1 },
+        oldEndPosition: { row: selEnd.lineNumber - 1, column: selEnd.column - 1 },
+        newEndPosition: { row: newPos.lineNumber - 1, column: newPos.column - 1 }
+      });
       this.selection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       this.editStack.pushEdit(beforeSelection, this.selection, new TextChange(startOffset, selectedText, startOffset, ''));
     }
@@ -1838,16 +1995,37 @@ export class EditorView implements IEditorTouchHost {
     const totalDeleteCount = deleteBefore + deleteAfter;
 
     let replacedText = '';
+    const editStartPos = this.buffer.getPositionAt(editOffset);
     if (totalDeleteCount > 0) {
-      const delStart = this.buffer.getPositionAt(editOffset);
       const delEnd = this.buffer.getPositionAt(editOffset + totalDeleteCount);
       replacedText = this.buffer.getValueInRange(
-        new Range(delStart.lineNumber, delStart.column, delEnd.lineNumber, delEnd.column)
+        new Range(editStartPos.lineNumber, editStartPos.column, delEnd.lineNumber, delEnd.column)
       );
       this.buffer.delete(editOffset, totalDeleteCount);
+      treeEdits.push({
+        startIndex: editOffset,
+        oldEndIndex: editOffset + totalDeleteCount,
+        newEndIndex: editOffset,
+        startPosition: { row: editStartPos.lineNumber - 1, column: editStartPos.column - 1 },
+        oldEndPosition: { row: delEnd.lineNumber - 1, column: delEnd.column - 1 },
+        newEndPosition: { row: editStartPos.lineNumber - 1, column: editStartPos.column - 1 }
+      });
     }
 
+    const beforeInsertLen = this.buffer.getLength();
     this.buffer.insert(editOffset, enterResult.textToInsert);
+    const insertedLen = this.buffer.getLength() - beforeInsertLen;
+    if (insertedLen > 0) {
+      const insertEndPos = this.buffer.getPositionAt(editOffset + insertedLen);
+      treeEdits.push({
+        startIndex: editOffset,
+        oldEndIndex: editOffset,
+        newEndIndex: editOffset + insertedLen,
+        startPosition: { row: editStartPos.lineNumber - 1, column: editStartPos.column - 1 },
+        oldEndPosition: { row: editStartPos.lineNumber - 1, column: editStartPos.column - 1 },
+        newEndPosition: { row: insertEndPos.lineNumber - 1, column: insertEndPos.column - 1 }
+      });
+    }
 
     // 4. Position cursor at the indented location
     const newCursorOffset = editOffset + enterResult.cursorOffset;
@@ -1862,7 +2040,7 @@ export class EditorView implements IEditorTouchHost {
     );
     this.editStack.pushStackElement();
 
-    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter: newPos.lineNumber });
+    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter: newPos.lineNumber, treeEdits });
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);

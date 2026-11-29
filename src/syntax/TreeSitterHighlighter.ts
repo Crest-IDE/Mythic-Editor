@@ -8,10 +8,20 @@
 
 import Parser from 'web-tree-sitter';
 import { ITextBuffer } from '../core/buffer/ITextBuffer';
+import { Range } from '../core/model/Range';
 import { ILineToken, ILineTokensProvider } from '../view/RenderedLinesCollection';
 
 export interface ITreeSitterInitOptions {
   locateFile?: (scriptName: string, scriptDirectory?: string) => string;
+}
+
+export interface ITreeSitterEdit {
+  startIndex: number;
+  oldEndIndex: number;
+  newEndIndex: number;
+  startPosition: { row: number; column: number };
+  oldEndPosition: { row: number; column: number };
+  newEndPosition: { row: number; column: number };
 }
 
 function getBaseUrl(): string {
@@ -117,11 +127,15 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static initPromise: Promise<void> | null = null;
   private static loadedLanguages: Map<string, Parser.Language> = new Map();
   private static loadedQueries: Map<string, Parser.Query> = new Map();
+  private static readonly PARSE_CHUNK_SIZE = 4096;
+  private static readonly QUERY_OVERSCAN_LINES = 32;
 
   private currentLanguage: string;
   private parser: Parser | null = null;
   private tree: Parser.Tree | null = null;
+  private buffer: ITextBuffer | null = null;
   private lineTokensMap: Map<number, ILineToken[]> = new Map();
+  private tokenizedLines: Set<number> = new Set();
 
   constructor(language: string = 'javascript') {
     this.currentLanguage = language;
@@ -294,12 +308,28 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
       }
+      this.lineTokensMap.clear();
+      this.tokenizedLines.clear();
     }
     return this.initParser(language);
   }
 
   getLanguage(): string {
     return this.currentLanguage;
+  }
+
+  dispose(): void {
+    if (this.tree) {
+      try { this.tree.delete(); } catch (_) {}
+      this.tree = null;
+    }
+    if (this.parser) {
+      try { this.parser.delete(); } catch (_) {}
+      this.parser = null;
+    }
+    this.lineTokensMap.clear();
+    this.tokenizedLines.clear();
+    this.buffer = null;
   }
 
   /**
@@ -324,45 +354,250 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   }
 
   /**
-   * Parse the document buffer and compute tokenized spans for all lines.
+   * Stream directly from ITextBuffer to web-tree-sitter in 4KB UTF-16 chunks
+   * without allocating a full-document string via buffer.getText().
    */
-  update(buffer: ITextBuffer): void {
+  private createBufferInput(buffer: ITextBuffer): Parser.Input {
+    const docLen = buffer.getLength();
+    return (startIndex: number, _startPoint?: Parser.Point, endIndex?: number): string | null => {
+      if (startIndex < 0 || startIndex >= docLen) {
+        return null;
+      }
+      let targetEnd = endIndex !== undefined
+        ? Math.min(docLen, endIndex)
+        : Math.min(docLen, startIndex + TreeSitterHighlighter.PARSE_CHUNK_SIZE);
+      if (targetEnd <= startIndex) {
+        return null;
+      }
+      const startPos = buffer.getPositionAt(startIndex);
+      let endPos = buffer.getPositionAt(targetEnd);
+      let slice = buffer.getValueInRange(
+        new Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column)
+      );
+      if (endIndex === undefined && slice.length > 0 && targetEnd < docLen) {
+        const lastCode = slice.charCodeAt(slice.length - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          endPos = buffer.getPositionAt(targetEnd + 1);
+          slice = buffer.getValueInRange(
+            new Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column)
+          );
+        }
+      }
+      return slice;
+    };
+  }
+
+  /**
+   * Parse or incrementally update the Tree-sitter CST.
+   * Line tokens are queried lazily for the visible viewport via prepareViewport() / getLineTokens().
+   */
+  update(buffer: ITextBuffer, edits?: ITreeSitterEdit | ITreeSitterEdit[]): void {
+    this.buffer = buffer;
     if (!this.parser) return;
 
-    this.lineTokensMap.clear();
-    const source = buffer.getText();
-    if (!source) return;
-
-    try {
+    const docLen = buffer.getLength();
+    if (docLen === 0) {
       if (this.tree) {
         try { this.tree.delete(); } catch (_) {}
         this.tree = null;
       }
-      this.tree = this.parser.parse(source);
-      if (!this.tree) return;
+      this.lineTokensMap.clear();
+      this.tokenizedLines.clear();
+      return;
+    }
 
-      const query = TreeSitterHighlighter.loadedQueries.get(this.currentLanguage);
-      if (query) {
-        this.collectTokensFromQuery(query, this.tree.rootNode, buffer);
+    try {
+      const inputFn = this.createBufferInput(buffer);
+      const editList = edits ? (Array.isArray(edits) ? edits : [edits]) : null;
+
+      if (editList && editList.length > 0 && this.tree) {
+        const oldTree = this.tree;
+        for (let i = 0; i < editList.length; i++) {
+          oldTree.edit(editList[i]);
+        }
+
+        const newTree = this.parser.parse(inputFn, oldTree);
+        if (!newTree) {
+          this.lineTokensMap.clear();
+          this.tokenizedLines.clear();
+          return;
+        }
+
+        const changedRanges = oldTree.getChangedRanges(newTree);
+        try { oldTree.delete(); } catch (_) {}
+        this.tree = newTree;
+
+        if (editList.length === 1) {
+          this.applyCacheEditAndInvalidate(editList[0], changedRanges);
+        } else {
+          this.lineTokensMap.clear();
+          this.tokenizedLines.clear();
+        }
+      } else {
+        if (this.tree) {
+          try { this.tree.delete(); } catch (_) {}
+          this.tree = null;
+        }
+        this.lineTokensMap.clear();
+        this.tokenizedLines.clear();
+        this.tree = this.parser.parse(inputFn) ?? null;
       }
     } catch {
-      // In case of parser error, gracefully leave tokens empty
+      // Fallback: clear stale tree/tokens on unexpected parser error
+      if (this.tree) {
+        try { this.tree.delete(); } catch (_) {}
+        this.tree = null;
+      }
+      this.lineTokensMap.clear();
+      this.tokenizedLines.clear();
     }
   }
 
   /**
-   * Get token spans for a specific 1-based line number.
+   * Shift cached line numbers after a single edit and invalidate changed AST ranges.
    */
-  getLineTokens(lineNumber: number): ILineToken[] | undefined {
+  private applyCacheEditAndInvalidate(edit: ITreeSitterEdit, changedRanges: Parser.Range[]): void {
+    const editStartLine = edit.startPosition.row + 1;
+    const oldEndLine = edit.oldEndPosition.row + 1;
+    const newEndLine = edit.newEndPosition.row + 1;
+    const rowDelta = newEndLine - oldEndLine;
+
+    if (this.tokenizedLines.size > 0) {
+      if (rowDelta !== 0) {
+        const nextTokenized = new Set<number>();
+        const nextTokensMap = new Map<number, ILineToken[]>();
+
+        for (const line of this.tokenizedLines) {
+          if (line < editStartLine) {
+            nextTokenized.add(line);
+            const toks = this.lineTokensMap.get(line);
+            if (toks) nextTokensMap.set(line, toks);
+          } else if (line > oldEndLine) {
+            const shifted = line + rowDelta;
+            nextTokenized.add(shifted);
+            const toks = this.lineTokensMap.get(line);
+            if (toks) nextTokensMap.set(shifted, toks);
+          }
+        }
+        this.tokenizedLines = nextTokenized;
+        this.lineTokensMap = nextTokensMap;
+      }
+
+      // Always invalidate edited lines (plus immediate neighbors)
+      const invStart = Math.max(1, editStartLine - 1);
+      const invEnd = newEndLine + 1;
+      for (let line = invStart; line <= invEnd; line++) {
+        this.tokenizedLines.delete(line);
+        this.lineTokensMap.delete(line);
+      }
+
+      // Invalidate any AST ranges reported changed by Tree-sitter
+      for (let i = 0; i < changedRanges.length; i++) {
+        const r = changedRanges[i];
+        const rStart = r.startPosition.row + 1;
+        const rEnd = r.endPosition.row + 1;
+        for (const line of Array.from(this.tokenizedLines)) {
+          if (line >= rStart && line <= rEnd) {
+            this.tokenizedLines.delete(line);
+            this.lineTokensMap.delete(line);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Ensure all lines in the visible viewport (plus overscan) are tokenized.
+   * Avoids querying off-screen AST nodes in large files.
+   */
+  prepareViewport(
+    startLineNumber: number,
+    endLineNumber: number,
+    overscan: number = TreeSitterHighlighter.QUERY_OVERSCAN_LINES
+  ): void {
+    if (!this.tree || !this.buffer) return;
+    const lineCount = this.buffer.getLineCount();
+    if (lineCount <= 0) return;
+
+    const clampedStart = Math.max(1, Math.min(startLineNumber, lineCount));
+    const clampedEnd = Math.max(clampedStart, Math.min(endLineNumber, lineCount));
+
+    let missingStart = -1;
+    let missingEnd = -1;
+    for (let line = clampedStart; line <= clampedEnd; line++) {
+      if (!this.tokenizedLines.has(line)) {
+        if (missingStart === -1) missingStart = line;
+        missingEnd = line;
+      }
+    }
+
+    if (missingStart === -1) {
+      return;
+    }
+
+    const winStart = Math.max(1, missingStart - overscan);
+    const winEnd = Math.min(lineCount, missingEnd + overscan);
+    this.tokenizeRange(winStart, winEnd);
+  }
+
+  /**
+   * Return cached tokens for a line without triggering new Tree-sitter queries.
+   */
+  getLineTokensIfCached(lineNumber: number): ILineToken[] | undefined {
     return this.lineTokensMap.get(lineNumber);
   }
 
   /**
-   * Collect tokens using SCM pattern matches (Helix / Neovim style highlights.scm).
+   * Get token spans for a specific 1-based line number (lazily queries a small window if uncached).
    */
-  private collectTokensFromQuery(query: Parser.Query, root: Parser.SyntaxNode, buffer: ITextBuffer): void {
-    const captures = query.captures(root);
-    for (const capture of captures) {
+  getLineTokens(lineNumber: number): ILineToken[] | undefined {
+    if (!this.tokenizedLines.has(lineNumber)) {
+      if (this.tree && this.buffer) {
+        const lineCount = this.buffer.getLineCount();
+        if (lineNumber >= 1 && lineNumber <= lineCount) {
+          const overscan = TreeSitterHighlighter.QUERY_OVERSCAN_LINES;
+          this.tokenizeRange(
+            Math.max(1, lineNumber - overscan),
+            Math.min(lineCount, lineNumber + overscan)
+          );
+        }
+      }
+    }
+    return this.lineTokensMap.get(lineNumber);
+  }
+
+  private tokenizeRange(startLine: number, endLine: number): void {
+    if (!this.tree || !this.buffer) return;
+
+    for (let line = startLine; line <= endLine; line++) {
+      this.tokenizedLines.add(line);
+      this.lineTokensMap.delete(line);
+    }
+
+    const query = TreeSitterHighlighter.loadedQueries.get(this.currentLanguage);
+    if (!query) return;
+
+    this.collectTokensFromQuery(query, this.tree.rootNode, this.buffer, startLine, endLine);
+  }
+
+  /**
+   * Collect tokens using SCM pattern matches scoped to [startLine, endLine].
+   */
+  private collectTokensFromQuery(
+    query: Parser.Query,
+    root: Parser.SyntaxNode,
+    buffer: ITextBuffer,
+    startLine: number,
+    endLine: number
+  ): void {
+    const startPoint: Parser.Point = { row: startLine - 1, column: 0 };
+    const endPoint: Parser.Point = { row: endLine, column: 0 };
+    const captures = query.captures(root, startPoint, endPoint);
+    const minRow = startLine - 1;
+    const maxRow = endLine - 1;
+
+    for (let c = 0; c < captures.length; c++) {
+      const capture = captures[c];
       const tokenType = this.mapCaptureNameToType(capture.name);
       if (!tokenType) continue;
 
@@ -371,10 +606,12 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       const endPos = node.endPosition;
 
       if (startPos.row === endPos.row) {
-        const lineNum = startPos.row + 1;
-        this.applyTokenToLine(lineNum, startPos.column, endPos.column, tokenType);
+        if (startPos.row < minRow || startPos.row > maxRow) continue;
+        this.applyTokenToLine(startPos.row + 1, startPos.column, endPos.column, tokenType);
       } else {
-        for (let r = startPos.row; r <= endPos.row; r++) {
+        const rStart = Math.max(startPos.row, minRow);
+        const rEnd = Math.min(endPos.row, maxRow);
+        for (let r = rStart; r <= rEnd; r++) {
           const lineNum = r + 1;
           const lineLen = buffer.getLineLength(lineNum);
           const startCol = r === startPos.row ? startPos.column : 0;
@@ -390,7 +627,17 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
   private applyTokenToLine(lineNumber: number, startIndex: number, endIndex: number, type: string): void {
     if (endIndex <= startIndex) return;
-    const existing = this.lineTokensMap.get(lineNumber) || [];
+    let existing = this.lineTokensMap.get(lineNumber);
+    if (!existing) {
+      this.lineTokensMap.set(lineNumber, [{ startIndex, endIndex, type }]);
+      return;
+    }
+    // Fast append path: tokens inside tokenizeRange are freshly allocated, so in-place push is safe
+    const last = existing[existing.length - 1];
+    if (startIndex >= last.endIndex) {
+      existing.push({ startIndex, endIndex, type });
+      return;
+    }
     const updated = this.applyInterval(existing, startIndex, endIndex, type);
     this.lineTokensMap.set(lineNumber, updated);
   }
