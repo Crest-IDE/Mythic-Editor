@@ -435,3 +435,31 @@
 
 
 
+.mythic-decorations-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.mythic-deco-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background-color: var(--mythic-deco-line-bg, rgba(255, 200, 50, 0.14));
+}
+
+.mythic-deco-squiggle {
+  position: absolute;
+  border-bottom: 2px wavy var(--mythic-deco-squiggle-fg, #f87171);
+  box-sizing: border-box;
+}
+
+.mythic-deco-after {
+  position: absolute;
+  font-size: 0.9em;
+  font-style: italic;
+  opacity: 0.72;
+  color: var(--mythic-deco-after-fg, #9ca3af);
+  white-space: nowrap;
+}

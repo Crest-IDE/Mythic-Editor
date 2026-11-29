@@ -26,6 +26,7 @@ import { ViewSelection } from './ViewSelection';
 import { ViewCurrentLineHighlight, LineHighlightMode } from './ViewCurrentLineHighlight';
 import { ViewBracketMatch } from './ViewBracketMatch';
 import { ViewIndentGuides, IGuidesOptions } from './ViewIndentGuides';
+import { ViewDecorations, IDecorationItem } from './ViewDecorations';
 import { BracketMatching, type BracketMatch, IInvalidBracket } from '../core/language/BracketMatching';
 import { guessIndentation } from '../core/language/IndentationGuesser';
 import { InputController } from './InputController';
@@ -41,6 +42,16 @@ import { FoldingRegions } from '../core/language/FoldingRanges';
 import { computeRanges } from '../core/language/IndentRangeProvider';
 import type { FoldingMarkers } from '../core/language/languageConfiguration';
 import './editor.css';
+
+export interface IEditorEdit {
+  range: {
+    startLineNumber: number;
+    startColumn: number;
+    endLineNumber: number;
+    endColumn: number;
+  };
+  text: string;
+}
 
 export type WordWrapMode = 'off' | 'on' | 'wordWrapColumn' | 'bounded';
 export type LineNumbersMode = 'on' | 'off' | 'relative' | 'interval' | ((lineNumber: number) => string);
@@ -89,6 +100,7 @@ export class EditorView implements IEditorTouchHost {
   private lineHighlight: ViewCurrentLineHighlight;
   private bracketMatch: ViewBracketMatch;
   private indentGuides: ViewIndentGuides;
+  private viewDecorations: ViewDecorations;
   private inputController: InputController;
 
   private selection: Selection = new Selection(1, 1, 1, 1);
@@ -198,6 +210,7 @@ export class EditorView implements IEditorTouchHost {
     this.lineHighlight = new ViewCurrentLineHighlight(this.viewport, options.renderLineHighlight ?? 'all');
     this.bracketMatch = new ViewBracketMatch(this.viewport);
     this.indentGuides = new ViewIndentGuides(this.viewport, options.guides);
+    this.viewDecorations = new ViewDecorations(this.viewport);
     if (options.matchBrackets !== undefined) {
       this.matchBrackets = options.matchBrackets;
     }
@@ -218,6 +231,7 @@ export class EditorView implements IEditorTouchHost {
 
     // Assemble DOM
     this.linesContent.appendChild(this.lineHighlight.element);
+    this.linesContent.appendChild(this.viewDecorations.element);
     this.linesContent.appendChild(this.indentGuides.container);
     this.linesContent.appendChild(this.selectionOverlay.container);
     this.linesContent.appendChild(this.bracketMatch.container);
@@ -313,6 +327,43 @@ export class EditorView implements IEditorTouchHost {
 
   getBuffer(): ITextBuffer {
     return this.buffer;
+  }
+
+  /**
+   * Applies atomic range edits bottom-up so earlier line/column offsets stay valid,
+   * re-renders the view, and notifies `onDidChangeContent`.
+   */
+  applyEdits(edits: IEditorEdit[]): boolean {
+    if (!Array.isArray(edits) || edits.length === 0) return false;
+    const sorted = [...edits].sort((a, b) => {
+      if (b.range.startLineNumber !== a.range.startLineNumber) {
+        return b.range.startLineNumber - a.range.startLineNumber;
+      }
+      return b.range.startColumn - a.range.startColumn;
+    });
+    for (const edit of sorted) {
+      const r = edit.range;
+      const range = new Range(r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn);
+      this.buffer.applyEdit(range, edit.text ?? '');
+    }
+    this.render();
+    this.options.onDidChangeContent?.(this.buffer);
+    return true;
+  }
+
+  setDecorations(owner: string, key: string, items: IDecorationItem[]): void {
+    this.viewDecorations.setDecorations(owner, key, items);
+    this.render(true);
+  }
+
+  clearDecorations(owner: string, key: string): void {
+    this.viewDecorations.clearDecorations(owner, key);
+    this.render(true);
+  }
+
+  disposeDecorations(owner: string): void {
+    this.viewDecorations.disposeOwner(owner);
+    this.render(true);
   }
 
   setBuffer(newBuffer: ITextBuffer): void {
@@ -1821,6 +1872,10 @@ export class EditorView implements IEditorTouchHost {
     this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
 
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
+
+    const startModelLine = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
+    const endModelLine = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
+    this.viewDecorations.render(startModelLine, endModelLine, this.buffer);
 
     if (scrollOnly) {
       return;
