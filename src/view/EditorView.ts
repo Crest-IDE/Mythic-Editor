@@ -44,6 +44,7 @@ import type { FoldingMarkers } from '../core/language/languageConfiguration';
 import type { IDisposable } from '../core/suggest/CancellationToken';
 import type { ICompletionProvider, ISuggestOptions } from '../core/suggest/CompletionTypes';
 import { SuggestController, type ITransactionalEditItem } from './SuggestController';
+import { getWordBoundsAtPosition } from '../core/suggest/BuiltInProviders';
 import './editor.css';
 
 export interface IEditorEdit {
@@ -1641,6 +1642,13 @@ export class EditorView implements IEditorTouchHost {
   }
 
   getWordAtPosition(pos: Position): { startColumn: number; endColumn: number; word: string } | null {
+    const customPattern = LanguageConfigurationRegistry.getInstance().getLanguageConfiguration(
+      this.languageId
+    ).wordPattern;
+    if (customPattern) {
+      return getWordBoundsAtPosition(this.buffer, pos, customPattern);
+    }
+
     const lineContent = this.buffer.getLineContent(pos.lineNumber);
     if (!lineContent || lineContent.length === 0) return null;
     const colIndex = Math.min(Math.max(0, pos.column - 1), lineContent.length);
@@ -2550,6 +2558,7 @@ export class EditorView implements IEditorTouchHost {
 
   // --- Input Handlers ---
   private handleType(text: string): void {
+    this.suggestController.onWillType(text);
     const beforeSelection = this.selection;
     const prevLineCount = this.buffer.getLineCount();
     const prevDocLength = this.buffer.getLength();

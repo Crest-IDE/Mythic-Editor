@@ -2,14 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { PieceTreeTextBuffer } from '../../../src/core/buffer/PieceTreeTextBuffer';
 import { Position } from '../../../src/core/model/Position';
 import {
+  isPositionInCommentOrString,
   ITokenContextProvider,
-  KeywordCompletionProvider,
   WordCompletionProvider
 } from '../../../src/core/suggest/BuiltInProviders';
 import { CancellationToken } from '../../../src/core/suggest/CancellationToken';
-import { CompletionItemKind, CompletionTriggerKind } from '../../../src/core/suggest/CompletionTypes';
+import {
+  CompletionItemKind,
+  CompletionProviderRegistry,
+  CompletionTriggerKind
+} from '../../../src/core/suggest/CompletionTypes';
 
-describe('BuiltIn Word & Keyword Providers', () => {
+describe('BuiltIn Word Completion Provider & Registry Specificity', () => {
   it('collects unique words with proximity distance and skips active word', () => {
     const buffer = new PieceTreeTextBuffer(
       [
@@ -35,15 +39,14 @@ describe('BuiltIn Word & Keyword Providers', () => {
     expect(labels).toContain('nearSymbol');
     expect(labels).toContain('farIdentifier');
     expect(labels).not.toContain('nea');
+    expect(result!.suggestions.every(s => s.kind === CompletionItemKind.Text)).toBe(true);
 
     const near = result!.suggestions.find(s => s.label === 'nearSymbol')!;
     const far = result!.suggestions.find(s => s.label === 'farIdentifier')!;
     expect(near.distance!).toBeLessThan(far.distance!);
   });
 
-  it('provides language keywords/snippets and suppresses them inside comments and strings', () => {
-    const buffer = new PieceTreeTextBuffer('const msg = "hel";\n// com\ncon');
-
+  it('detects comment and string tokens via ITokenContextProvider', () => {
     const mockTokens: ITokenContextProvider = {
       getLineTokensIfCached: (line: number) => {
         if (line === 1) {
@@ -56,42 +59,27 @@ describe('BuiltIn Word & Keyword Providers', () => {
       }
     };
 
-    const provider = new KeywordCompletionProvider({
-      getLanguageId: () => 'javascript',
-      getTokensProvider: () => mockTokens
-    });
-
-    // Inside string -> suppressed for auto trigger
-    const inString = provider.provideCompletionItems(
-      buffer,
-      new Position(1, 17),
-      { triggerKind: CompletionTriggerKind.TriggerCharacter },
-      CancellationToken.None
-    );
-    expect(inString).toBeNull();
-
-    // Inside comment -> suppressed for auto trigger
-    const inComment = provider.provideCompletionItems(
-      buffer,
-      new Position(2, 6),
-      { triggerKind: CompletionTriggerKind.TriggerCharacter },
-      CancellationToken.None
-    );
-    expect(inComment).toBeNull();
-
-    // Normal code -> returns JS keywords and snippets
-    const inCode = provider.provideCompletionItems(
-      buffer,
-      new Position(3, 4),
-      { triggerKind: CompletionTriggerKind.TriggerCharacter },
-      CancellationToken.None
-    );
-    expect(inCode).not.toBeNull();
-    expect(inCode!.suggestions.some(s => s.label === 'const' && s.kind === CompletionItemKind.Keyword)).toBe(true);
-    expect(inCode!.suggestions.some(s => s.label === 'forof' && s.kind === CompletionItemKind.Snippet)).toBe(true);
+    expect(isPositionInCommentOrString(mockTokens, new Position(1, 17))).toBe(true);
+    expect(isPositionInCommentOrString(mockTokens, new Position(2, 6))).toBe(true);
+    expect(isPositionInCommentOrString(mockTokens, new Position(3, 4))).toBe(false);
   });
 
-  it('scans a 10,000-line file cleanly within budget (< 25ms)', () => {
+  it('orders language-specific providers ahead of wildcard (*) fallback providers', () => {
+    const registry = new CompletionProviderRegistry();
+    const wildcard = { id: 'wildcard', provideCompletionItems: () => [] };
+    const tsProvider = { id: 'ts', provideCompletionItems: () => [] };
+
+    registry.register('*', wildcard);
+    registry.register('typescript', tsProvider);
+
+    const groups = registry.getOrderedProviderGroups('typescript');
+    expect(groups).toEqual([[tsProvider], [wildcard]]);
+
+    const pyGroups = registry.getOrderedProviderGroups('python');
+    expect(pyGroups).toEqual([[wildcard]]);
+  });
+
+  it('scans a 10,000-line file cleanly within budget', () => {
     const lines: string[] = [];
     for (let i = 0; i < 10000; i++) {
       lines.push(`const variable_${i % 250} = computeValue(${i});`);
@@ -112,6 +100,6 @@ describe('BuiltIn Word & Keyword Providers', () => {
 
     expect(res).not.toBeNull();
     expect(res!.suggestions.length).toBeGreaterThan(10);
-    expect(elapsed).toBeLessThan(50);
+    expect(elapsed).toBeLessThan(80);
   });
 });

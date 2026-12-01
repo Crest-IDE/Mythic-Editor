@@ -36,6 +36,7 @@ export interface ICompletionModelOptions {
   snippetSuggestions?: 'top' | 'bottom' | 'inline' | 'none';
   filterGraceful?: boolean;
   matchOnWordStartOnly?: boolean;
+  localityBonus?: boolean;
 }
 
 export class CompletionModel {
@@ -221,7 +222,9 @@ export class CompletionModel {
       }
 
       item.idx = i;
-      item.distance = item.completion.distance ?? item.distance ?? 0;
+      item.distance = this._options.localityBonus
+        ? (item.completion.distance ?? item.distance ?? 0)
+        : 0;
       target.push(item);
     }
 
@@ -241,14 +244,6 @@ export class CompletionModel {
     }
     if (a.distance > b.distance) {
       return 1;
-    }
-    if (a.sortTextLow !== undefined && b.sortTextLow !== undefined) {
-      if (a.sortTextLow < b.sortTextLow) {
-        return -1;
-      }
-      if (a.sortTextLow > b.sortTextLow) {
-        return 1;
-      }
     }
     if (a.idx < b.idx) {
       return -1;

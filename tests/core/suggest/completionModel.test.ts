@@ -38,9 +38,9 @@ describe('CompletionModel & SuggestMemory', () => {
   it('performs incremental refilter (Incr) when typing forward and full refilter (All) on backspace', () => {
     const pos = new Position(1, 2); // after "c"
     const items = [
+      makeItem('concat', pos, { kind: CompletionItemKind.Method }),
       makeItem('console', pos, { kind: CompletionItemKind.Variable }),
       makeItem('const', pos, { kind: CompletionItemKind.Keyword }),
-      makeItem('concat', pos, { kind: CompletionItemKind.Method }),
       makeItem('fetch', pos, { kind: CompletionItemKind.Function })
     ];
 
@@ -94,7 +94,7 @@ describe('CompletionModel & SuggestMemory', () => {
       makeItem('alpha', pos, { distance: 50 }, true),
       makeItem('alphaNear', pos, { distance: 2 }, true)
     ];
-    const model = new CompletionModel(items, 2, new LineContext('a', 0));
+    const model = new CompletionModel(items, 2, new LineContext('a', 0), { localityBonus: true });
     expect(model.items.map(i => i.textLabel)).toEqual(['alphaNear', 'alpha']);
     expect(model.getIncompleteProviders().has(dummyProvider)).toBe(true);
   });

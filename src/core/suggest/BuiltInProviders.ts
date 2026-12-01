@@ -1,8 +1,12 @@
 /**
- * Mythic Editor - Built-in Word & Keyword Completion Providers
+ * Mythic Editor - Built-in Word-Based Completion Provider
  *
- * Grounded in VS Code word-based completions & snippet/keyword suggestions,
- * optimized for large files with bounded window scanning.
+ * Grounded in VS Code:
+ * - vs/editor/browser/services/editorWorkerService.ts (WordBasedCompletionItemProvider)
+ * - vs/editor/common/config/editorOptions.ts (quickSuggestions comments/strings off)
+ *
+ * Provides document word completions (CompletionItemKind.Text) as a fallback
+ * when no language/LSP provider produces results, using bounded scanning for large files.
  */
 
 import { ITextBuffer } from '../buffer/ITextBuffer';
@@ -11,13 +15,11 @@ import { Position } from '../model/Position';
 import { ICancellationToken } from './CancellationToken';
 import {
   CompletionItemKind,
-  CompletionTriggerKind,
   computeDefaultCompletionRange,
   ICompletionContext,
   ICompletionItem,
   ICompletionList,
-  ICompletionProvider,
-  InsertTextRule
+  ICompletionProvider
 } from './CompletionTypes';
 
 export interface ISuggestTokenSpan {
@@ -40,6 +42,11 @@ const DEFAULT_WORD_REGEX = /[a-zA-Z_$][a-zA-Z0-9_$]*/g;
 const MAX_SCAN_LINE_RADIUS = 500;
 const MAX_UNIQUE_WORDS = 2000;
 const MAX_LINE_SCAN_LENGTH = 2000;
+
+function cloneGlobalRegex(pattern: RegExp): RegExp {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  return new RegExp(pattern.source, flags);
+}
 
 export function getWordBoundsAtPosition(
   buffer: ITextBuffer,
@@ -76,11 +83,6 @@ export function getWordBoundsAtPosition(
   return null;
 }
 
-function cloneGlobalRegex(pattern: RegExp): RegExp {
-  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
-  return new RegExp(pattern.source, flags);
-}
-
 export function isPositionInCommentOrString(
   tokensProvider: ITokenContextProvider | null | undefined,
   position: Position
@@ -96,7 +98,6 @@ export function isPositionInCommentOrString(
   }
 
   const charIdx = Math.max(0, position.column - 1);
-  // Check character immediately before cursor when typing at token end
   const probeIdx = charIdx > 0 ? charIdx - 1 : 0;
 
   for (const tok of tokens) {
@@ -108,6 +109,7 @@ export function isPositionInCommentOrString(
 }
 
 /**
+ * VS Code-style word-based completion provider (`*` wildcard fallback).
  * Scans a bounded window around the cursor for identifier words in the buffer.
  */
 export class WordCompletionProvider implements ICompletionProvider {
@@ -156,7 +158,6 @@ export class WordCompletionProvider implements ICompletionProvider {
           regex.lastIndex++;
           continue;
         }
-        // Skip the active word currently being typed at the cursor
         if (
           lineNum === position.lineNumber &&
           activeBounds &&
@@ -181,7 +182,6 @@ export class WordCompletionProvider implements ICompletionProvider {
       }
     };
 
-    // Expand outward from cursor line so closest symbols are collected first
     scanLine(position.lineNumber);
     const maxOffset = Math.max(position.lineNumber - minLine, maxLine - position.lineNumber);
     for (let offset = 1; offset <= maxOffset; offset++) {
@@ -201,150 +201,11 @@ export class WordCompletionProvider implements ICompletionProvider {
       suggestions.push({
         label: word,
         kind: CompletionItemKind.Text,
-        detail: 'word',
+        insertText: word,
         range: defaultRange,
         distance
       });
     }
-
-    return { suggestions, incomplete: false };
-  }
-}
-
-const LANGUAGE_ALIASES: Record<string, string> = {
-  js: 'javascript',
-  jsx: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  ts: 'typescript',
-  tsx: 'typescript',
-  mts: 'typescript',
-  cts: 'typescript',
-  py: 'python',
-  htm: 'html'
-};
-
-function makeKeywordItem(label: string): ICompletionItem {
-  return { label, kind: CompletionItemKind.Keyword, detail: 'keyword' };
-}
-
-function makeSnippetItem(label: string, insertText: string, detail: string): ICompletionItem {
-  return {
-    label,
-    kind: CompletionItemKind.Snippet,
-    insertText,
-    insertTextRules: InsertTextRule.InsertAsSnippet,
-    detail
-  };
-}
-
-const JS_COMMON_ITEMS: ICompletionItem[] = [
-  ...[
-    'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
-    'debugger', 'default', 'delete', 'do', 'else', 'export', 'extends',
-    'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof',
-    'let', 'new', 'null', 'return', 'static', 'super', 'switch', 'this',
-    'throw', 'true', 'try', 'typeof', 'undefined', 'var', 'void', 'while', 'yield'
-  ].map(makeKeywordItem),
-  makeSnippetItem('for', 'for (let ${1:i} = 0; ${1:i} < ${2:array}.length; ${1:i}++) {\n\t$0\n}', 'For Loop'),
-  makeSnippetItem('forof', 'for (const ${1:item} of ${2:iterable}) {\n\t$0\n}', 'For-Of Loop'),
-  makeSnippetItem('fn', 'function ${1:name}(${2:params}) {\n\t$0\n}', 'Function Declaration'),
-  makeSnippetItem('afn', 'const ${1:name} = (${2:params}) => {\n\t$0\n};', 'Arrow Function'),
-  makeSnippetItem('if', 'if (${1:condition}) {\n\t$0\n}', 'If Statement'),
-  makeSnippetItem('trycatch', 'try {\n\t$1\n} catch (${2:error}) {\n\t$0\n}', 'Try / Catch'),
-  makeSnippetItem('clg', 'console.log($1);$0', 'console.log')
-];
-
-const TS_EXTRA_ITEMS: ICompletionItem[] = [
-  ...['abstract', 'as', 'declare', 'enum', 'implements', 'interface', 'keyof', 'namespace', 'private', 'protected', 'public', 'readonly', 'satisfies', 'type'].map(makeKeywordItem),
-  makeSnippetItem('interface', 'interface ${1:Name} {\n\t$0\n}', 'TypeScript Interface'),
-  makeSnippetItem('type', 'type ${1:Name} = $0;', 'Type Alias')
-];
-
-const PYTHON_ITEMS: ICompletionItem[] = [
-  ...[
-    'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
-    'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally',
-    'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal',
-    'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield'
-  ].map(makeKeywordItem),
-  makeSnippetItem('def', 'def ${1:name}(${2:args}):\n\t${3:pass}$0', 'Function Definition'),
-  makeSnippetItem('class', 'class ${1:ClassName}:\n\tdef __init__(self${2:, args}):\n\t\t$0', 'Class Definition'),
-  makeSnippetItem('ifmain', 'if __name__ == "__main__":\n\t${1:main()}$0', 'Main Guard')
-];
-
-const HTML_ITEMS: ICompletionItem[] = [
-  ...['div', 'span', 'section', 'header', 'footer', 'main', 'article', 'button', 'input', 'form', 'label', 'ul', 'li', 'script', 'style', 'link', 'meta'].map(
-    tag => makeSnippetItem(tag, `<${tag}>$1</${tag}>$0`, `<${tag}> element`)
-  ),
-  makeSnippetItem('html5', '<!DOCTYPE html>\n<html lang="${1:en}">\n<head>\n\t<meta charset="UTF-8" />\n\t<title>${2:Document}</title>\n</head>\n<body>\n\t$0\n</body>\n</html>', 'HTML5 Boilerplate'),
-  makeSnippetItem('a', '<a href="${1:#}">${2:link}</a>$0', 'Anchor Tag'),
-  makeSnippetItem('img', '<img src="${1:url}" alt="${2:alt}" />$0', 'Image Tag')
-];
-
-const CSS_ITEMS: ICompletionItem[] = [
-  ...[
-    'display', 'flex-direction', 'justify-content', 'align-items', 'gap',
-    'position', 'top', 'right', 'bottom', 'left', 'width', 'height',
-    'margin', 'padding', 'border', 'border-radius', 'background', 'color',
-    'font-size', 'font-weight', 'line-height', 'overflow', 'z-index', 'transition'
-  ].map(prop => ({ label: prop, kind: CompletionItemKind.Property, insertText: `${prop}: $1;$0`, insertTextRules: InsertTextRule.InsertAsSnippet, detail: 'CSS property' })),
-  makeSnippetItem('flexcenter', 'display: flex;\njustify-content: center;\nalign-items: center;$0', 'Flex Center')
-];
-
-const CUSTOM_LANGUAGE_KEYWORDS = new Map<string, ICompletionItem[]>([
-  ['javascript', JS_COMMON_ITEMS],
-  ['typescript', [...JS_COMMON_ITEMS, ...TS_EXTRA_ITEMS]],
-  ['python', PYTHON_ITEMS],
-  ['html', HTML_ITEMS],
-  ['css', CSS_ITEMS]
-]);
-
-export function registerLanguageKeywords(languageId: string, items: ICompletionItem[]): void {
-  const normalized = LANGUAGE_ALIASES[languageId.toLowerCase()] ?? languageId.toLowerCase();
-  const existing = CUSTOM_LANGUAGE_KEYWORDS.get(normalized) ?? [];
-  CUSTOM_LANGUAGE_KEYWORDS.set(normalized, [...existing, ...items]);
-}
-
-export class KeywordCompletionProvider implements ICompletionProvider {
-  readonly id = 'mythic.builtin.keyword';
-
-  constructor(private readonly _contextSource: ISuggestContextSource) {}
-
-  provideCompletionItems(
-    buffer: ITextBuffer,
-    position: Position,
-    context: ICompletionContext,
-    token: ICancellationToken
-  ): ICompletionList | null {
-    if (token.isCancellationRequested) {
-      return null;
-    }
-
-    // Suppress keyword/snippet auto-triggers inside comments and strings (manual Ctrl+Space still allowed)
-    if (context.triggerKind !== CompletionTriggerKind.Invoke) {
-      const tokensProvider = this._contextSource.getTokensProvider?.();
-      if (isPositionInCommentOrString(tokensProvider, position)) {
-        return null;
-      }
-    }
-
-    const rawLang = this._contextSource.getLanguageId().toLowerCase();
-    const lang = LANGUAGE_ALIASES[rawLang] ?? rawLang;
-    const entries = CUSTOM_LANGUAGE_KEYWORDS.get(lang);
-    if (!entries || entries.length === 0) {
-      return null;
-    }
-
-    const langConfig = LanguageConfigurationRegistry.getInstance().getLanguageConfiguration(lang);
-    const activeBounds = getWordBoundsAtPosition(buffer, position, langConfig.wordPattern);
-    const defaultRange = computeDefaultCompletionRange(buffer, position, activeBounds);
-
-    const suggestions: ICompletionItem[] = entries.map(entry => ({
-      ...entry,
-      range: entry.range ?? defaultRange,
-      distance: entry.kind === CompletionItemKind.Keyword ? 5 : 10
-    }));
 
     return { suggestions, incomplete: false };
   }

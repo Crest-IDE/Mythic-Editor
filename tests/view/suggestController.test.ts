@@ -184,11 +184,11 @@ describe('SuggestController & EditorView E2E Integration', () => {
     delete (globalThis as any).window;
   });
 
-  it('triggers on triggerCharacters (including surrogate pairs) and cancels stale async requests', async () => {
+  it('cancels stale async requests and triggers on triggerCharacters (including surrogate pairs)', async () => {
     const buffer = new PieceTreeTextBuffer('obj');
     const editor = new EditorView(container as unknown as HTMLElement, buffer, {
       languageId: 'typescript',
-      suggest: { wordBasedSuggestions: false, keywordSuggestions: false, quickSuggestionsDelay: 0 }
+      suggest: { wordBasedSuggestions: false, quickSuggestionsDelay: 0 }
     });
     editor.setSelection(new Selection(1, 4, 1, 4));
 
@@ -237,7 +237,7 @@ describe('SuggestController & EditorView E2E Integration', () => {
     const buffer = new PieceTreeTextBuffer('f');
     const editor = new EditorView(container as unknown as HTMLElement, buffer, {
       languageId: 'typescript',
-      suggest: { wordBasedSuggestions: false, keywordSuggestions: false, quickSuggestionsDelay: 0 }
+      suggest: { wordBasedSuggestions: false, quickSuggestionsDelay: 0 }
     });
     editor.setSelection(new Selection(1, 2, 1, 2));
 
@@ -302,11 +302,12 @@ describe('SuggestController & EditorView E2E Integration', () => {
   });
 
   it('pauses auto-trigger during IME composition and triggers on compositionend', async () => {
-    const buffer = new PieceTreeTextBuffer('');
+    const buffer = new PieceTreeTextBuffer('const consoleLog = 1;\n');
     const editor = new EditorView(container as unknown as HTMLElement, buffer, {
       languageId: 'javascript',
-      suggest: { wordBasedSuggestions: false, keywordSuggestions: true, quickSuggestionsDelay: 0 }
+      suggest: { wordBasedSuggestions: true, quickSuggestionsDelay: 0 }
     });
+    editor.setSelection(new Selection(2, 1, 2, 1));
 
     const inputCtrl = (editor as any).inputController;
     inputCtrl.textArea.dispatchEvent({ type: 'compositionstart' });
@@ -317,6 +318,48 @@ describe('SuggestController & EditorView E2E Integration', () => {
     inputCtrl.textArea.dispatchEvent({ type: 'compositionend', data: '' });
     await flushMicrotasks();
     expect(editor.getSuggestController().isSuggestWidgetVisible).toBe(true);
+    expect(editor.getSuggestController().model.completionModel?.items.map(i => i.textLabel)).toEqual([
+      'consoleLog',
+      'const'
+    ]);
+
+    editor.getSuggestController().dispose();
+  });
+
+  it('uses WordCompletionProvider only as fallback when language provider returns no results (VS Code orderedGroups)', async () => {
+    const buffer = new PieceTreeTextBuffer('const localWordValue = 1;\n');
+    const editor = new EditorView(container as unknown as HTMLElement, buffer, {
+      languageId: 'typescript',
+      suggest: { wordBasedSuggestions: true, quickSuggestionsDelay: 0 }
+    });
+    editor.setSelection(new Selection(2, 1, 2, 1));
+
+    let returnFromLsp = true;
+    editor.registerCompletionProvider(
+      {
+        provideCompletionItems() {
+          return returnFromLsp
+            ? [{ label: 'localLspSymbol', kind: CompletionItemKind.Variable }]
+            : [];
+        }
+      },
+      'typescript'
+    );
+
+    editor.typeText('loc');
+    await flushMicrotasks();
+
+    // LSP returned a result -> WordCompletionProvider (*) must NOT pollute suggestions
+    const lspLabels = editor.getSuggestController().model.completionModel!.items.map(i => i.textLabel);
+    expect(lspLabels).toEqual(['localLspSymbol']);
+
+    // When LSP returns empty -> WordCompletionProvider fallback runs
+    returnFromLsp = false;
+    editor.triggerSuggest();
+    await flushMicrotasks();
+
+    const fallbackLabels = editor.getSuggestController().model.completionModel!.items.map(i => i.textLabel);
+    expect(fallbackLabels).toEqual(['localWordValue']);
 
     editor.getSuggestController().dispose();
   });
@@ -326,7 +369,7 @@ describe('SuggestController & EditorView E2E Integration', () => {
     const editor = new EditorView(container as unknown as HTMLElement, buffer, {
       languageId: 'typescript',
       wordWrap: 'on',
-      suggest: { wordBasedSuggestions: false, keywordSuggestions: false, quickSuggestionsDelay: 0 }
+      suggest: { wordBasedSuggestions: false, quickSuggestionsDelay: 0 }
     });
     editor.setSelection(new Selection(2, 6, 2, 6));
 
@@ -384,6 +427,58 @@ describe('SuggestController & EditorView E2E Integration', () => {
     expect(buffer.getText()).toBe(
       "import { myFunc } from './lib';\nconst x = 1;\n  myFunc(arg) {\n    \n  }"
     );
+
+    editor.getSuggestController().dispose();
+  });
+
+  it('commits focused suggestion on commitCharacters and applies lazy additionalTextEdits after resolve', async () => {
+    const buffer = new PieceTreeTextBuffer('const x = 1;\ncon');
+    const editor = new EditorView(container as unknown as HTMLElement, buffer, {
+      languageId: 'typescript',
+      suggest: { wordBasedSuggestions: false, quickSuggestionsDelay: 0 }
+    });
+    editor.setSelection(new Selection(2, 4, 2, 4));
+
+    let resolveEditGate: (() => void) | undefined;
+    editor.registerCompletionProvider(
+      {
+        provideCompletionItems() {
+          return [
+            {
+              label: 'console',
+              kind: CompletionItemKind.Variable,
+              commitCharacters: ['.'],
+              range: new Range(2, 1, 2, 4)
+            }
+          ];
+        },
+        resolveCompletionItem(item) {
+          return new Promise(resolve => {
+            resolveEditGate = () =>
+              resolve({
+                ...item,
+                additionalTextEdits: [
+                  { range: new Range(1, 1, 1, 1), text: '// resolved\n' }
+                ]
+              });
+          });
+        }
+      },
+      'typescript'
+    );
+
+    editor.triggerSuggest();
+    await flushMicrotasks();
+    expect(editor.getSuggestController().isSuggestWidgetVisible).toBe(true);
+
+    // Typing commit character "." accepts "console" AND inserts "."
+    editor.typeText('.');
+    expect(buffer.getText()).toBe('const x = 1;\nconsole.');
+
+    // Complete async resolve -> applies lazy additionalTextEdits
+    resolveEditGate?.();
+    await flushMicrotasks();
+    expect(buffer.getText()).toBe('// resolved\nconst x = 1;\nconsole.');
 
     editor.getSuggestController().dispose();
   });

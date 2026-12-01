@@ -204,12 +204,11 @@ export class SuggestModel implements IDisposable {
       return;
     }
 
-    // If session is already active, content-change handling refilters/retriggers cleanly.
-    // Still check trigger characters (e.g. typing `.` after an active word).
-    if (!this._triggerOnLastCharacter(text)) {
-      if (this._triggerState === undefined) {
-        this._scheduleQuickSuggest();
-      }
+    if (!this.shouldAutoTrigger() && this._triggerOnLastCharacter(text)) {
+      return;
+    }
+    if (this._triggerState === undefined) {
+      this._scheduleQuickSuggest();
     }
   }
 
@@ -305,10 +304,19 @@ export class SuggestModel implements IDisposable {
 
     const buffer = this._host.getBuffer();
     const languageId = this._host.getLanguageId();
-    const allProviders = this._registry.getProvidersForLanguage(languageId);
-    const activeProviders = options.providerFilter
-      ? allProviders.filter(p => options.providerFilter!.has(p))
-      : allProviders;
+    const rawGroups = this._registry.getOrderedProviderGroups(languageId);
+    const activeProviders: ICompletionProvider[] = [];
+    const providerGroups: ICompletionProvider[][] = [];
+
+    for (const group of rawGroups) {
+      const filtered = options.providerFilter
+        ? group.filter(p => options.providerFilter!.has(p) || options.providerItemsToReuse?.has(p))
+        : group;
+      if (filtered.length > 0) {
+        providerGroups.push(filtered);
+        activeProviders.push(...filtered);
+      }
+    }
 
     if (activeProviders.length === 0 && !options.providerItemsToReuse?.size) {
       this.cancel();
@@ -349,34 +357,53 @@ export class SuggestModel implements IDisposable {
       }
     }
 
-    const tasks = activeProviders.map(async provider => {
-      if (token.isCancellationRequested) {
-        return;
+    const runGroups = async (): Promise<void> => {
+      for (const group of providerGroups) {
+        let didAddResult = false;
+        await Promise.all(
+          group.map(async provider => {
+            if (token.isCancellationRequested) {
+              return;
+            }
+            if (
+              options.providerItemsToReuse?.has(provider) &&
+              (!options.providerFilter || !options.providerFilter.has(provider))
+            ) {
+              const reused = options.providerItemsToReuse.get(provider)!;
+              didAddResult = didAddResult || reused.length > 0;
+              return;
+            }
+            try {
+              const raw = await provider.provideCompletionItems(buffer, pos, suggestCtx, token);
+              if (token.isCancellationRequested) {
+                return;
+              }
+              const list = normalizeProviderResult(raw);
+              if (!list) {
+                return;
+              }
+              if (typeof list.dispose === 'function') {
+                listsToDispose.push(list);
+              }
+              for (const item of list.suggestions) {
+                const itemWithRange: ICompletionItem = item.range
+                  ? item
+                  : { ...item, range: defaultRange };
+                collected.push(new ResolvedCompletionItem(pos, itemWithRange, list, provider));
+                didAddResult = true;
+              }
+            } catch {
+              // Provider failure should never break other providers
+            }
+          })
+        );
+        if (didAddResult || token.isCancellationRequested) {
+          break;
+        }
       }
-      try {
-        const raw = await provider.provideCompletionItems(buffer, pos, suggestCtx, token);
-        if (token.isCancellationRequested) {
-          return;
-        }
-        const list = normalizeProviderResult(raw);
-        if (!list) {
-          return;
-        }
-        if (typeof list.dispose === 'function') {
-          listsToDispose.push(list);
-        }
-        for (const item of list.suggestions) {
-          const itemWithRange: ICompletionItem = item.range
-            ? item
-            : { ...item, range: defaultRange };
-          collected.push(new ResolvedCompletionItem(pos, itemWithRange, list, provider));
-        }
-      } catch {
-        // Provider failure should never break other providers
-      }
-    });
+    };
 
-    void Promise.all(tasks).then(() => {
+    void runGroups().then(() => {
       if (this._requestToken === requestToken) {
         requestToken.dispose();
         this._requestToken = undefined;
@@ -411,7 +438,8 @@ export class SuggestModel implements IDisposable {
       ), {
         snippetSuggestions: opts.snippetSuggestions ?? 'inline',
         filterGraceful: opts.filterGraceful,
-        matchOnWordStartOnly: opts.matchOnWordStartOnly
+        matchOnWordStartOnly: opts.matchOnWordStartOnly,
+        localityBonus: opts.localityBonus
       });
 
       this._onNewContext(nowCtx, false);
@@ -454,12 +482,13 @@ export class SuggestModel implements IDisposable {
     if (opts.enabled === false || opts.quickSuggestions === false) {
       return;
     }
-    if (this._host.isInSnippet()) {
+    if (opts.snippetsPreventQuickSuggestions && this._host.isInSnippet()) {
       return;
     }
 
+    this.cancel();
     this._clearQuickSuggestTimer();
-    const delay = opts.quickSuggestionsDelay ?? 100;
+    const delay = opts.quickSuggestionsDelay ?? 10;
 
     const run = (): void => {
       this._quickSuggestTimer = undefined;
@@ -600,8 +629,9 @@ export class SuggestModel implements IDisposable {
         }
       } else {
         const hadShown = this._showedItems;
+        const reopen = Boolean(this._host.getOptions().reopenOnDelete);
         this.cancel();
-        if (hadShown) {
+        if (hadShown && reopen) {
           const splitAt = ctx.leadingLineContent.search(/\S*\s*$/);
           this._closedWithoutMatch = {
             lineNumber: ctx.lineNumber,
@@ -626,7 +656,7 @@ export class SuggestModel implements IDisposable {
   private _reopenAfterDelete(): void {
     const closed = this._closedWithoutMatch;
     this._closedWithoutMatch = undefined;
-    if (!closed) {
+    if (!closed || !this._host.getOptions().reopenOnDelete) {
       return;
     }
     const pos = this._host.getSelection().getPosition();

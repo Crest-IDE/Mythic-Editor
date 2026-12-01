@@ -11,7 +11,6 @@ import { Range } from '../core/model/Range';
 import { Selection } from '../core/model/Selection';
 import {
   ITokenContextProvider,
-  KeywordCompletionProvider,
   WordCompletionProvider
 } from '../core/suggest/BuiltInProviders';
 import {
@@ -29,7 +28,7 @@ import {
 } from '../core/suggest/CompletionTypes';
 import { SnippetSession } from '../core/suggest/SnippetSession';
 import { SuggestMemory } from '../core/suggest/SuggestMemory';
-import { SuggestModel } from '../core/suggest/SuggestModel';
+import { SuggestModel, SuggestState } from '../core/suggest/SuggestModel';
 import { ViewSuggestWidget } from './ViewSuggestWidget';
 
 export interface ITransactionalEditItem {
@@ -66,16 +65,17 @@ export class SuggestController implements IDisposable {
 
   private readonly _disposables = new DisposableStore();
   private _wordProviderRegistration: IDisposable | null = null;
-  private _keywordProviderRegistration: IDisposable | null = null;
   private _resolveToken: CancellationTokenSource | undefined;
+  private _asyncEditsToken: CancellationTokenSource | undefined;
   private _isApplyingMirror = false;
+  private _isFrozen = false;
 
   constructor(
     private readonly _host: IEditorSuggestHost,
     rootElement?: HTMLElement
   ) {
     const initialOpts = this._host.getOptions();
-    this.memory = new SuggestMemory(initialOpts.suggestMemory ?? 'recentlyUsed');
+    this.memory = new SuggestMemory(initialOpts.suggestMemory ?? 'first');
 
     this.model = new SuggestModel(
       {
@@ -119,9 +119,32 @@ export class SuggestController implements IDisposable {
 
   refreshOptions(): void {
     const opts = this._host.getOptions();
-    this.memory.setMode(opts.suggestMemory ?? 'recentlyUsed');
+    this.memory.setMode(opts.suggestMemory ?? 'first');
     this._syncBuiltInProviders();
     this.model.refreshProviders();
+  }
+
+  onWillType(text: string): void {
+    if (!text || !this.isSuggestWidgetVisible || this._isFrozen || this.model.state === SuggestState.Idle) {
+      return;
+    }
+    if (this._host.getOptions().acceptSuggestionOnCommitCharacter === false) {
+      return;
+    }
+    const items = this.model.completionModel?.items;
+    if (!items || items.length === 0) {
+      return;
+    }
+    const idx = this.widget ? this.widget.focusedIndex : 0;
+    const item = items[idx];
+    const commitChars = item?.completion.commitCharacters;
+    if (!commitChars || commitChars.length === 0) {
+      return;
+    }
+    const ch = text.charAt(text.length - 1);
+    if (commitChars.includes(ch)) {
+      this.acceptSuggestion(idx);
+    }
   }
 
   onDidLanguageChange(): void {
@@ -371,6 +394,57 @@ export class SuggestController implements IDisposable {
     }
     this._host.setSelection(finalSelection);
 
+    // VS Code pattern: if item wasn't resolved yet, resolve asynchronously to apply lazy additionalTextEdits
+    if (!item.isResolved && !Array.isArray(item.completion.additionalTextEdits)) {
+      this._asyncEditsToken?.cancel();
+      this._asyncEditsToken?.dispose();
+      const asyncCts = new CancellationTokenSource();
+      this._asyncEditsToken = asyncCts;
+      const acceptedAnchorOffset = mainStartOffset;
+
+      void item.resolve(asyncCts.token).then(() => {
+        if (this._asyncEditsToken === asyncCts) {
+          asyncCts.dispose();
+          this._asyncEditsToken = undefined;
+        }
+        const lazyEdits = item.completion.additionalTextEdits;
+        if (
+          asyncCts.token.isCancellationRequested ||
+          !Array.isArray(lazyEdits) ||
+          lazyEdits.length === 0
+        ) {
+          return;
+        }
+        const currentBuf = this._host.getBuffer();
+        const anchorPos = currentBuf.getPositionAt(acceptedAnchorOffset);
+        if (
+          lazyEdits.some(e => {
+            const r = Range.lift(e.range);
+            return (
+              r !== null &&
+              (r.startLineNumber > anchorPos.lineNumber ||
+                (r.startLineNumber === anchorPos.lineNumber && r.startColumn > anchorPos.column))
+            );
+          })
+        ) {
+          return;
+        }
+
+        const mapped: ITransactionalEditItem[] = [];
+        for (const e of lazyEdits) {
+          const r = Range.lift(e.range);
+          if (r) {
+            mapped.push({ range: r, text: e.text });
+          }
+        }
+        if (mapped.length === 0) {
+          return;
+        }
+        const curSel = this._host.getSelection();
+        this._host.applyTransactionalEdit(mapped, curSel, true, true);
+      });
+    }
+
     return true;
   }
 
@@ -454,9 +528,11 @@ export class SuggestController implements IDisposable {
 
   dispose(): void {
     this.cancelSuggest();
+    this._asyncEditsToken?.cancel();
+    this._asyncEditsToken?.dispose();
+    this._asyncEditsToken = undefined;
     this.snippetSession.cancel();
     this._wordProviderRegistration?.dispose();
-    this._keywordProviderRegistration?.dispose();
     this._disposables.dispose();
     this.model.dispose();
     this.widget?.dispose();
@@ -496,7 +572,6 @@ export class SuggestController implements IDisposable {
   private _syncBuiltInProviders(): void {
     const opts = this._host.getOptions();
     const enableWords = opts.wordBasedSuggestions !== false;
-    const enableKeywords = opts.keywordSuggestions !== false;
 
     const contextSource = {
       getLanguageId: () => this._host.getLanguageId(),
@@ -512,21 +587,12 @@ export class SuggestController implements IDisposable {
       this._wordProviderRegistration.dispose();
       this._wordProviderRegistration = null;
     }
-
-    if (enableKeywords && !this._keywordProviderRegistration) {
-      this._keywordProviderRegistration = this.registry.register(
-        '*',
-        new KeywordCompletionProvider(contextSource)
-      );
-    } else if (!enableKeywords && this._keywordProviderRegistration) {
-      this._keywordProviderRegistration.dispose();
-      this._keywordProviderRegistration = null;
-    }
   }
 
   private _bindEvents(): void {
     this._disposables.add(
       this.model.onDidSuggest(event => {
+        this._isFrozen = event.isFrozen;
         const items = event.completionModel.items;
         if (items.length === 0) {
           this.widget?.hide();
@@ -549,6 +615,7 @@ export class SuggestController implements IDisposable {
     this._disposables.add(
       this.model.onDidCancel(e => {
         if (!e.retrigger) {
+          this._isFrozen = false;
           this._resolveToken?.cancel();
           this._resolveToken?.dispose();
           this._resolveToken = undefined;

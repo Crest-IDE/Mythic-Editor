@@ -113,13 +113,16 @@ export interface ISuggestOptions {
   quickSuggestions?: boolean;
   quickSuggestionsDelay?: number;
   wordBasedSuggestions?: boolean;
-  keywordSuggestions?: boolean;
   acceptSuggestionOnEnter?: 'on' | 'smart' | 'off';
+  acceptSuggestionOnCommitCharacter?: boolean;
   insertMode?: 'insert' | 'replace';
   snippetSuggestions?: 'top' | 'bottom' | 'inline' | 'none';
   suggestMemory?: 'first' | 'recentlyUsed' | 'recentlyUsedByPrefix';
   filterGraceful?: boolean;
   matchOnWordStartOnly?: boolean;
+  localityBonus?: boolean;
+  reopenOnDelete?: boolean;
+  snippetsPreventQuickSuggestions?: boolean;
 }
 
 export function isCompletionRange(range: IRange | ICompletionRange): range is ICompletionRange {
@@ -250,6 +253,7 @@ export class ResolvedCompletionItem {
 interface IRegistryEntry {
   selector: string | string[] | '*';
   provider: ICompletionProvider;
+  specificity: number;
 }
 
 export class CompletionProviderRegistry implements IDisposable {
@@ -258,7 +262,8 @@ export class CompletionProviderRegistry implements IDisposable {
   readonly onDidChange = this._onDidChange.event;
 
   register(languageSelector: string | string[] | '*', provider: ICompletionProvider): IDisposable {
-    const entry: IRegistryEntry = { selector: languageSelector, provider };
+    const specificity = languageSelector === '*' ? 1 : 10;
+    const entry: IRegistryEntry = { selector: languageSelector, provider, specificity };
     this._entries.push(entry);
     this._onDidChange.fire(undefined);
 
@@ -272,22 +277,47 @@ export class CompletionProviderRegistry implements IDisposable {
   }
 
   getProvidersForLanguage(languageId: string): ICompletionProvider[] {
+    return this.getOrderedProviderGroups(languageId).flat();
+  }
+
+  /**
+   * Returns matching providers grouped by specificity descending (VS Code LanguageFeatureRegistry.orderedGroups):
+   * language-specific/LSP providers first, wildcard (`*`) providers last.
+   */
+  getOrderedProviderGroups(languageId: string): ICompletionProvider[][] {
     const normalized = languageId.toLowerCase();
-    const result: ICompletionProvider[] = [];
+    const matched: IRegistryEntry[] = [];
+
     for (const entry of this._entries) {
       if (entry.selector === '*') {
-        result.push(entry.provider);
+        matched.push(entry);
       } else if (typeof entry.selector === 'string') {
         if (entry.selector.toLowerCase() === normalized) {
-          result.push(entry.provider);
+          matched.push(entry);
         }
       } else if (Array.isArray(entry.selector)) {
         if (entry.selector.some(lang => lang.toLowerCase() === normalized)) {
-          result.push(entry.provider);
+          matched.push(entry);
         }
       }
     }
-    return result;
+
+    matched.sort((a, b) => b.specificity - a.specificity);
+
+    const groups: ICompletionProvider[][] = [];
+    let currentScore: number | undefined;
+    let currentGroup: ICompletionProvider[] = [];
+
+    for (const entry of matched) {
+      if (currentScore !== entry.specificity) {
+        currentScore = entry.specificity;
+        currentGroup = [];
+        groups.push(currentGroup);
+      }
+      currentGroup.push(entry.provider);
+    }
+
+    return groups;
   }
 
   getAllTriggerCharacters(languageId: string): Set<string> {
