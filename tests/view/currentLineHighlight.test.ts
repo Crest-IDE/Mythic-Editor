@@ -319,4 +319,82 @@ describe('EditorView Current Line Highlight Integration', () => {
     editor.focus();
     expect(editor.getLineHighlight().element.classList.contains('inactive')).toBe(false);
   });
+
+  it('spans all wrapped visual lines in ViewCurrentLineHighlight when range is provided', () => {
+    const viewport = new Viewport(21, 8.4);
+    const highlight = new ViewCurrentLineHighlight(viewport, 'all');
+
+    // Cursor on view line 3 belonging to a model line spanning view lines 2..4
+    highlight.update(3, true, true, 2, 4);
+    expect(highlight.getCurrentLine()).toBe(3);
+    expect(highlight.element.style.transform).toBe('translate3d(0, 21px, 0)');
+    expect(highlight.element.style.height).toBe('63px');
+  });
+
+  it('highlights entire wrapped logical line and keeps gutter/content aligned across focus and blur when wordWrap is on', () => {
+    const container = new MockElement();
+    const longLine1 = 'alpha beta gamma delta epsilon zeta eta theta iota kappa';
+    const buffer = new PieceTreeTextBuffer(`${longLine1}\nshort line 2\nshort line 3`, '\n');
+    const editor = new EditorView(container as any, buffer, {
+      wordWrap: 'wordWrapColumn',
+      wordWrapColumn: 20,
+      renderLineHighlight: 'all'
+    });
+
+    const gutter = (editor as any).gutter;
+    const highlight = editor.getLineHighlight();
+    const lineHeight = (editor as any).viewport.lineHeight;
+
+    // Determine view line span of model line 1
+    const line2StartView = editor.getViewPosition({ lineNumber: 2, column: 1 } as any).lineNumber;
+    const line1ViewCount = line2StartView - 1;
+    expect(line1ViewCount).toBeGreaterThan(1);
+
+    // 1. Move cursor into a wrapped continuation slice of model line 1
+    editor.setSelection(new Selection(1, 25, 1, 25));
+    const activeViewOnLine1 = editor.getViewPosition(editor.getPosition()).lineNumber;
+    expect(activeViewOnLine1).toBeGreaterThan(1);
+    expect(activeViewOnLine1).toBeLessThanOrEqual(line1ViewCount);
+
+    // Content highlight covers all wrapped slices of model line 1 (view lines 1..line1ViewCount)
+    expect(highlight.getCurrentLine()).toBe(activeViewOnLine1);
+    expect(highlight.element.style.transform).toBe('translate3d(0, 0px, 0)');
+    expect(highlight.element.style.height).toBe(`${line1ViewCount * lineHeight}px`);
+
+    // Gutter marks all wrapped slices of model line 1 active (including line number '1'), not line 2
+    for (let vl = 1; vl <= line1ViewCount; vl++) {
+      expect(gutter.getLineNumberElement(vl)?.classList.contains('active')).toBe(true);
+    }
+    expect(gutter.getLineNumberElement(line2StartView)?.classList.contains('active')).toBe(false);
+
+    // 2. Move cursor to model line 2 (which is at view line > 2)
+    editor.setSelection(new Selection(2, 1, 2, 1));
+    expect(highlight.getCurrentLine()).toBe(line2StartView);
+    expect(highlight.element.style.transform).toBe(`translate3d(0, ${(line2StartView - 1) * lineHeight}px, 0)`);
+    expect(highlight.element.style.height).toBe(`${lineHeight}px`);
+    for (let vl = 1; vl <= line1ViewCount; vl++) {
+      expect(gutter.getLineNumberElement(vl)?.classList.contains('active')).toBe(false);
+    }
+    expect(gutter.getLineNumberElement(line2StartView)?.classList.contains('active')).toBe(true);
+
+    // 3. Blur and focus must NOT jump content highlight back to model line 2 (view line 2)
+    editor.blur();
+    expect(highlight.element.classList.contains('inactive')).toBe(true);
+    expect(highlight.getCurrentLine()).toBe(line2StartView);
+    expect(highlight.element.style.transform).toBe(`translate3d(0, ${(line2StartView - 1) * lineHeight}px, 0)`);
+    expect(highlight.element.style.height).toBe(`${lineHeight}px`);
+
+    editor.focus();
+    expect(highlight.element.classList.contains('inactive')).toBe(false);
+    expect(highlight.getCurrentLine()).toBe(line2StartView);
+    expect(highlight.element.style.transform).toBe(`translate3d(0, ${(line2StartView - 1) * lineHeight}px, 0)`);
+    expect(highlight.element.style.height).toBe(`${lineHeight}px`);
+
+    // 4. Toggling wordWrap off restores single-line model coordinates
+    editor.setWordWrap('off');
+    expect(highlight.getCurrentLine()).toBe(2);
+    expect(highlight.element.style.transform).toBe(`translate3d(0, ${lineHeight}px, 0)`);
+    expect(highlight.element.style.height).toBe(`${lineHeight}px`);
+    expect(gutter.getLineNumberElement(2)?.classList.contains('active')).toBe(true);
+  });
 });

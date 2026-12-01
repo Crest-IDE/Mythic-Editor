@@ -18,7 +18,7 @@ import {
 } from '../core/model';
 import { FontMetrics, IFontMetrics } from './FontMetrics';
 import { Viewport } from './Viewport';
-import { RenderedLinesCollection, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
+import { RenderedLinesCollection, ILineToken, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
 import type { ITreeSitterEdit } from '../syntax/TreeSitterHighlighter';
 import { ViewGutter } from './ViewGutter';
 import { ViewCursor } from './ViewCursor';
@@ -116,7 +116,7 @@ export class EditorView implements IEditorTouchHost {
   private offSide: boolean = false;
   private wordWrap: WordWrapMode = 'off';
   private wordWrapColumn: number = 80;
-  private wrappingIndent: WrappingIndent = 'same';
+  private wrappingIndent: WrappingIndent = WrappingIndent.Same;
   private wordBreak: WordBreakMode = 'normal';
   private projections: (ModelLineProjection | null | undefined)[] = [];
   private prefixSumComputer: PrefixSumComputer = new PrefixSumComputer([1]);
@@ -154,7 +154,7 @@ export class EditorView implements IEditorTouchHost {
     this.options = options;
     this.wordWrap = options.wordWrap ?? 'off';
     this.wordWrapColumn = options.wordWrapColumn ?? 80;
-    this.wrappingIndent = options.wrappingIndent ?? 'same';
+    this.wrappingIndent = options.wrappingIndent ?? WrappingIndent.Same;
     this.wordBreak = options.wordBreak ?? 'normal';
     this.foldingEnabled = options.folding ?? true;
     this.lineNumbers = options.lineNumbers ?? 'on';
@@ -1262,12 +1262,12 @@ export class EditorView implements IEditorTouchHost {
       const clampedEnd = Math.min(endOffset, bEnd);
       viewBrackets.push({
         ...b,
-        range: {
-          startLineNumber: viewLineNumber,
-          startColumn: indentLen + (clampedStart - startOffset) + 1,
-          endLineNumber: viewLineNumber,
-          endColumn: indentLen + (clampedEnd - startOffset) + 1
-        }
+        range: new Range(
+          viewLineNumber,
+          indentLen + (clampedStart - startOffset) + 1,
+          viewLineNumber,
+          indentLen + (clampedEnd - startOffset) + 1
+        )
       });
     }
 
@@ -1359,9 +1359,50 @@ export class EditorView implements IEditorTouchHost {
     this.updateLineHighlightState();
   }
 
+  private getActiveLineHighlightRange(
+    modelPos: Position = this.selection.getPosition(),
+    viewPos: Position = this.convertModelPositionToViewPosition(modelPos)
+  ): { activeViewLine: number; firstViewLine: number; lastViewLine: number } {
+    const activeViewLine = viewPos.lineNumber;
+    if (this.wordWrap === 'off') {
+      return {
+        activeViewLine,
+        firstViewLine: activeViewLine,
+        lastViewLine: activeViewLine
+      };
+    }
+
+    const modelLineNumber = this.convertViewPositionToModelPosition(new Position(activeViewLine, 1)).lineNumber;
+    const firstViewLine = this.convertModelPositionToViewPosition(new Position(modelLineNumber, 1), 'right').lineNumber;
+    const lastViewLine = this.convertModelPositionToViewPosition(
+      new Position(modelLineNumber, this.buffer.getLineLength(modelLineNumber) + 1),
+      'left'
+    ).lineNumber;
+
+    return {
+      activeViewLine,
+      firstViewLine: Math.min(firstViewLine, lastViewLine, activeViewLine),
+      lastViewLine: Math.max(firstViewLine, lastViewLine, activeViewLine)
+    };
+  }
+
+  private updateLineHighlightOverlay(
+    modelPos: Position = this.selection.getPosition(),
+    viewPos: Position = this.convertModelPositionToViewPosition(modelPos)
+  ): { activeViewLine: number; firstViewLine: number; lastViewLine: number } {
+    const range = this.getActiveLineHighlightRange(modelPos, viewPos);
+    this.lineHighlight.update(
+      range.activeViewLine,
+      this.selection.isEmpty(),
+      this.isFocused,
+      range.firstViewLine,
+      range.lastViewLine
+    );
+    return range;
+  }
+
   private updateLineHighlightState(): void {
-    const pos = this.selection.getPosition();
-    this.lineHighlight.update(pos.lineNumber, this.selection.isEmpty(), this.isFocused);
+    this.updateLineHighlightOverlay();
     this.updateBracketMatch();
     if (this.isFocused) {
       this.gutter.container.classList.remove('inactive');
@@ -1527,8 +1568,8 @@ export class EditorView implements IEditorTouchHost {
 
     const totalViewLines = this.getTotalViewLines();
     const visible = this.viewport.getVisibleLines(totalViewLines);
-    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
-    this.lineHighlight.update(viewPos.lineNumber, newSelection.isEmpty(), this.isFocused);
+    const highlightRange = this.updateLineHighlightOverlay(pos, viewPos);
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, highlightRange, pos.lineNumber);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
@@ -1761,6 +1802,7 @@ export class EditorView implements IEditorTouchHost {
       const newWrappingCol = this.computeWrappingColumn();
       if (newWrappingCol !== oldWrappingCol) {
         this.recomputeWraps();
+        this.applyFoldsToPrefixSum();
         this.linesCollection.flush();
         this.gutter.flush();
       }
@@ -1769,6 +1811,7 @@ export class EditorView implements IEditorTouchHost {
     const isWrapping = this.isViewportWrapping();
     const highlightWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
     this.lineHighlight?.updateWidth(highlightWidth);
+    this.updateLineHighlightOverlay();
   }
 
   private computeMaxLineWidth(): number {
@@ -1829,10 +1872,12 @@ export class EditorView implements IEditorTouchHost {
     let totalViewLines = this.getTotalViewLines();
     let visible = this.viewport.getVisibleLines(totalViewLines);
 
+    let wrapsChanged = false;
     if (this.hasPendingBackgroundWraps && this.wordWrap !== 'off') {
       const wrapStart = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
       const wrapEnd = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
       if (this.ensureWrapsForRange(wrapStart - 20, wrapEnd + 40)) {
+        wrapsChanged = true;
         totalViewLines = this.getTotalViewLines();
         visible = this.viewport.getVisibleLines(totalViewLines);
         this.updateCanvasHeight();
@@ -1868,8 +1913,9 @@ export class EditorView implements IEditorTouchHost {
 
     const pos = this.selection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
+    const highlightRange = this.getActiveLineHighlightRange(pos, viewPos);
 
-    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, highlightRange, pos.lineNumber);
 
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
 
@@ -1877,7 +1923,7 @@ export class EditorView implements IEditorTouchHost {
     const endModelLine = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
     this.viewDecorations.render(startModelLine, endModelLine, this.buffer);
 
-    if (scrollOnly) {
+    if (scrollOnly && !wrapsChanged) {
       return;
     }
 
@@ -1893,7 +1939,13 @@ export class EditorView implements IEditorTouchHost {
 
     this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
-    this.lineHighlight.update(viewPos.lineNumber, this.selection.isEmpty(), this.isFocused);
+    this.lineHighlight.update(
+      highlightRange.activeViewLine,
+      this.selection.isEmpty(),
+      this.isFocused,
+      highlightRange.firstViewLine,
+      highlightRange.lastViewLine
+    );
     const isWrapping = this.isViewportWrapping();
     const highlightWidth = isWrapping ? this.viewport.width : Math.max(this.maxLineWidth, this.viewport.width);
     this.lineHighlight.updateWidth(highlightWidth);
@@ -2027,15 +2079,19 @@ export class EditorView implements IEditorTouchHost {
   private updateGutter(
     startLineNumber: number,
     endLineNumber: number,
-    activeViewLine: number,
+    activeViewRange: number | { firstViewLine: number; lastViewLine: number },
     activeModelLine: number
   ): void {
     const showLineNumbers = this.lineNumbers !== 'off';
     const isRelative = this.lineNumbers === 'relative';
+    const gutterActiveRange =
+      typeof activeViewRange === 'number'
+        ? activeViewRange
+        : { startLineNumber: activeViewRange.firstViewLine, endLineNumber: activeViewRange.lastViewLine };
     this.gutter.update(
       startLineNumber,
       endLineNumber,
-      this.shouldRenderGutterHighlight() ? activeViewLine : undefined,
+      this.shouldRenderGutterHighlight() ? gutterActiveRange : undefined,
       showLineNumbers ? (viewLine: number) => this.formatViewLineNumber(viewLine, activeModelLine) : undefined,
       this.foldingEnabled
         ? (viewLine: number) => {
@@ -2064,9 +2120,9 @@ export class EditorView implements IEditorTouchHost {
     this.lineHighlight.setMode(mode);
     const pos = this.selection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
-    this.lineHighlight.update(viewPos.lineNumber, this.selection.isEmpty(), this.isFocused);
+    const highlightRange = this.updateLineHighlightOverlay(pos, viewPos);
     const visible = this.viewport.getVisibleLines(this.getTotalViewLines());
-    this.updateGutter(visible.startLineNumber, visible.endLineNumber, viewPos.lineNumber, pos.lineNumber);
+    this.updateGutter(visible.startLineNumber, visible.endLineNumber, highlightRange, pos.lineNumber);
   }
 
   getLineHighlight(): ViewCurrentLineHighlight {

@@ -47,7 +47,13 @@ export class ViewCurrentLineHighlight {
     return this.isVisible;
   }
 
-  update(activeLineNumber: number, selectionIsEmpty: boolean, isFocused: boolean = true): void {
+  update(
+    activeLineNumber: number,
+    selectionIsEmpty: boolean,
+    isFocused: boolean = true,
+    firstViewLineNumber: number = activeLineNumber,
+    lastViewLineNumber: number = activeLineNumber
+  ): void {
     this.currentLine = activeLineNumber;
 
     const shouldShow =
@@ -68,9 +74,12 @@ export class ViewCurrentLineHighlight {
       this.isVisible = true;
     }
 
-    const top = this.viewport.getLineTop(activeLineNumber);
+    const startLine = Math.max(1, Math.min(firstViewLineNumber, lastViewLineNumber));
+    const endLine = Math.max(startLine, firstViewLineNumber, lastViewLineNumber);
+    const top = this.viewport.getLineTop(startLine);
+    const height = (endLine - startLine + 1) * this.viewport.lineHeight;
     this.element.style.transform = `translate3d(0, ${top}px, 0)`;
-    this.element.style.height = `${this.viewport.lineHeight}px`;
+    this.element.style.height = `${height}px`;
 
     if (isFocused) {
       this.element.classList.remove('inactive');

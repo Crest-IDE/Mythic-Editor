@@ -52,7 +52,7 @@ export class ViewGutter {
   update(
     startLineNumber: number,
     endLineNumber: number,
-    activeLineNumber?: number,
+    activeLineNumber?: number | { startLineNumber: number; endLineNumber: number },
     textProvider?: (line: number) => string,
     foldStateProvider?: (line: number) => FoldIndicatorState,
     onToggleFold?: (line: number) => void,
@@ -60,6 +60,10 @@ export class ViewGutter {
     isRelative: boolean = false
   ): void {
     this.onToggleFoldHandler = onToggleFold;
+    const activeStart =
+      typeof activeLineNumber === 'number' ? activeLineNumber : activeLineNumber?.startLineNumber;
+    const activeEnd =
+      typeof activeLineNumber === 'number' ? activeLineNumber : activeLineNumber?.endLineNumber;
 
     for (const [line, el] of this.renderedNumbers.entries()) {
       if (!showLineNumbers || line < startLineNumber || line > endLineNumber) {
@@ -109,14 +113,30 @@ export class ViewGutter {
           this.container.appendChild(numEl);
           this.renderedNumbers.set(line, numEl);
         } else {
+          if (numEl.style.height !== heightPx) {
+            numEl.style.height = heightPx;
+          }
+          if (numEl.style.lineHeight !== heightPx) {
+            numEl.style.lineHeight = heightPx;
+          }
+          const topPx = `${this.viewport.getLineTop(line)}px`;
+          if (numEl.style.top !== topPx) {
+            numEl.style.top = topPx;
+          }
           if (textProvider && numEl.textContent !== nextText) {
             numEl.textContent = nextText;
           }
         }
 
-        if (line === activeLineNumber) {
+        const isLineActive =
+          activeStart !== undefined &&
+          activeEnd !== undefined &&
+          line >= activeStart &&
+          line <= activeEnd;
+
+        if (isLineActive) {
           numEl.classList.add('active');
-          if (isRelative) {
+          if (isRelative && nextText !== '') {
             numEl.classList.add('relative-current-line-number');
           } else {
             numEl.classList.remove('relative-current-line-number');
