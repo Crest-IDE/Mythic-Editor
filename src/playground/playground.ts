@@ -5,6 +5,7 @@
 import { PieceTreeTextBuffer } from '../core/buffer/PieceTreeTextBuffer';
 import { Position } from '../core/model/Position';
 import { EditorView } from '../view/EditorView';
+import { WebGPUBackend, type WgpuTelemetry } from '../view/wgpu';
 import { TreeSitterHighlighter } from '../syntax/TreeSitterHighlighter';
 
 const SAMPLES: Record<string, string> = {
@@ -118,6 +119,7 @@ class PlaygroundApp {
   private highlighter: TreeSitterHighlighter | null = null;
   private logBox: HTMLElement;
   private mountEl: HTMLElement;
+  private preferredRenderer: 'dom' | 'wgpu' = WebGPUBackend.isSupported() ? 'wgpu' : 'dom';
 
   constructor() {
     this.mountEl = document.getElementById('editor-mount')!;
@@ -125,13 +127,21 @@ class PlaygroundApp {
 
     this.initEditor(SAMPLES.basic, 'typescript');
     this.bindEvents();
+    const rendererBtn = document.getElementById('btn-renderer') as HTMLButtonElement | null;
+    if (rendererBtn && this.preferredRenderer === 'wgpu') {
+      rendererBtn.textContent = '🚀 Renderer: WebGPU';
+    }
     this.log('Interactive Editor View mounted successfully.');
   }
 
   private async initEditor(text: string, language: string = 'typescript'): Promise<void> {
     this.mountEl.innerHTML = '';
     const buffer = new PieceTreeTextBuffer(text, '\n');
-    this.editorView = new EditorView(this.mountEl, buffer, { languageId: language });
+    this.editorView = new EditorView(this.mountEl, buffer, {
+      languageId: language,
+      renderer: this.preferredRenderer,
+      onWgpuTelemetry: (t) => this.updateWgpuHud(t),
+    });
 
     if (this.highlighter) {
       if (this.highlighter.getLanguage() !== language) {
@@ -186,7 +196,86 @@ class PlaygroundApp {
     }
   }
 
+  private updateWgpuHud(t: WgpuTelemetry): void {
+    const statusEl = document.getElementById('wgpu-status');
+    const fpsEl = document.getElementById('wgpu-fps');
+    const drawsEl = document.getElementById('wgpu-draws');
+    const atlasEl = document.getElementById('wgpu-atlas');
+
+    if (statusEl) {
+      if (this.preferredRenderer === 'dom') {
+        statusEl.textContent = 'DOM Mode';
+        statusEl.style.color = '#94a3b8';
+      } else if (t.status === 'ready') {
+        statusEl.textContent = 'WebGPU Active';
+        statusEl.style.color = '#34d399';
+      } else if (t.status === 'unsupported') {
+        statusEl.textContent = 'Unsupported';
+        statusEl.style.color = '#f87171';
+      } else {
+        statusEl.textContent = t.status;
+        statusEl.style.color = '#fbbf24';
+      }
+    }
+    if (fpsEl) fpsEl.textContent = t.status === 'ready' ? `${t.fps} fps / ${t.frameTimeMs}ms` : '-';
+    if (drawsEl) {
+      drawsEl.textContent =
+        t.status === 'ready'
+          ? `${t.drawCalls}c / ${t.uploadedBytes}B (${t.glyphInstances}g)`
+          : '-';
+    }
+    if (atlasEl) {
+      atlasEl.textContent = t.status === 'ready' ? `${t.atlasGlyphs} glyphs (${t.atlasOccupancy}%)` : '-';
+    }
+  }
+
   private bindEvents(): void {
+    const rendererBtn = document.getElementById('btn-renderer') as HTMLButtonElement | null;
+    rendererBtn?.addEventListener('click', async () => {
+      const nextMode = this.preferredRenderer === 'dom' ? 'wgpu' : 'dom';
+      if (nextMode === 'wgpu') {
+        rendererBtn.textContent = '⏳ Init WebGPU...';
+        const ok = await this.editorView.setRenderer('wgpu');
+        if (ok) {
+          this.preferredRenderer = 'wgpu';
+          rendererBtn.textContent = '🚀 Renderer: WebGPU';
+          this.log('Switched to WebGPU (wgpu) renderer!');
+        } else {
+          this.preferredRenderer = 'dom';
+          rendererBtn.textContent = '⚡ Renderer: DOM';
+          this.log('WebGPU unavailable in this browser — stayed on DOM renderer.');
+        }
+      } else {
+        await this.editorView.setRenderer('dom');
+        this.preferredRenderer = 'dom';
+        rendererBtn.textContent = '⚡ Renderer: DOM';
+        this.updateWgpuHud({
+          status: 'uninitialized',
+          fps: 0,
+          frameTimeMs: 0,
+          drawCalls: 0,
+          uploadedBytes: 0,
+          rectInstances: 0,
+          glyphInstances: 0,
+          atlasGlyphs: 0,
+          atlasOccupancy: 0,
+        });
+        this.log('Switched back to DOM renderer.');
+      }
+    });
+
+    document.getElementById('btn-stress-100k')?.addEventListener('click', async () => {
+      const t0 = performance.now();
+      const lines: string[] = [];
+      for (let i = 1; i <= 100000; i++) {
+        lines.push(`const item_${i} = computeHash(${i}, "mythic-wgpu-${i % 97}"); // line ${i}`);
+      }
+      const bigText = lines.join('\n');
+      await this.initEditor(bigText, 'typescript');
+      const dt = (performance.now() - t0).toFixed(1);
+      this.log(`Loaded 100,000 lines (${bigText.length.toLocaleString()} chars) in ${dt}ms! Scroll away!`);
+    });
+
     // Sample select
     const sampleSelect = document.getElementById('sample-select') as HTMLSelectElement;
     sampleSelect?.addEventListener('change', async () => {

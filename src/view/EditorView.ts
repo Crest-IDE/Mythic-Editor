@@ -45,6 +45,7 @@ import type { IDisposable } from '../core/suggest/CancellationToken';
 import type { ICompletionProvider, ISuggestOptions } from '../core/suggest/CompletionTypes';
 import { SuggestController, type ITransactionalEditItem } from './SuggestController';
 import { getWordBoundsAtPosition } from '../core/suggest/BuiltInProviders';
+import { WebGPUBackend, WebGPUViewRenderer, type WgpuTelemetry } from './wgpu';
 import './editor.css';
 
 export interface IEditorEdit {
@@ -82,6 +83,8 @@ export interface IEditorOptions {
   folding?: boolean;
   lineNumbers?: LineNumbersMode;
   suggest?: ISuggestOptions;
+  renderer?: 'dom' | 'wgpu';
+  onWgpuTelemetry?: (telemetry: WgpuTelemetry) => void;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -108,6 +111,8 @@ export class EditorView implements IEditorTouchHost {
   private indentGuides: ViewIndentGuides;
   private viewDecorations: ViewDecorations;
   private inputController: InputController;
+  private rendererMode: 'dom' | 'wgpu' = 'dom';
+  private wgpuRenderer: WebGPUViewRenderer | null = null;
 
   private selection: Selection = new Selection(1, 1, 1, 1);
   private isPointerDown: boolean = false;
@@ -300,6 +305,100 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
+    if (options.renderer === 'wgpu' || (options.renderer === undefined && WebGPUBackend.isSupported())) {
+      void this.setRenderer('wgpu');
+    }
+  }
+
+  getRendererMode(): 'dom' | 'wgpu' {
+    return this.rendererMode;
+  }
+
+  async setRenderer(mode: 'dom' | 'wgpu'): Promise<boolean> {
+    if (mode === 'dom') {
+      this.rendererMode = 'dom';
+      if (this.wgpuRenderer) {
+        this.wgpuRenderer.canvas.style.display = 'none';
+      }
+      this.setDomVisualLayersVisible(true);
+      this.render();
+      return true;
+    }
+
+    if (!this.wgpuRenderer) {
+      this.wgpuRenderer = new WebGPUViewRenderer(this.options.onWgpuTelemetry);
+      this.rootElement.appendChild(this.wgpuRenderer.canvas);
+    }
+    this.wgpuRenderer.canvas.style.display = 'block';
+
+    const ok = await this.wgpuRenderer.init();
+    if (!ok) {
+      this.wgpuRenderer.canvas.style.display = 'none';
+      this.rendererMode = 'dom';
+      this.setDomVisualLayersVisible(true);
+      return false;
+    }
+
+    this.rendererMode = 'wgpu';
+    this.setDomVisualLayersVisible(false);
+    this.render();
+    return true;
+  }
+
+  private setDomVisualLayersVisible(visible: boolean): void {
+    const val = visible ? '' : 'hidden';
+    this.linesContent.style.visibility = val;
+    this.gutter.container.style.visibility = val;
+    this.cursor.element.style.visibility = val;
+    this.selectionOverlay.container.style.visibility = val;
+    this.lineHighlight.element.style.visibility = val;
+    this.indentGuides.container.style.visibility = val;
+    // Keep the invisible textarea focusable in wgpu mode so mobile keyboards (Gboard/IME) open!
+    this.inputController.textArea.style.visibility = 'visible';
+  }
+
+  private computeWgpuSelectionRects(
+    viewSelection: Range,
+    startViewLine: number,
+    endViewLine: number
+  ): Array<{ top: number; left: number; width: number; height: number }> {
+    if (viewSelection.isEmpty()) return [];
+    const rects: Array<{ top: number; left: number; width: number; height: number }> = [];
+    const fromLine = Math.max(startViewLine, viewSelection.startLineNumber);
+    const toLine = Math.min(endViewLine, viewSelection.endLineNumber);
+
+    for (let line = fromLine; line <= toLine; line++) {
+      const lineContent = this.getViewLineContent(line);
+      let left = 0;
+      let width = 0;
+
+      if (viewSelection.startLineNumber === viewSelection.endLineNumber) {
+        left = this.viewport.getColumnLeft(viewSelection.startColumn, lineContent);
+        const right = this.viewport.getColumnLeft(viewSelection.endColumn, lineContent);
+        width = Math.max(0, right - left);
+      } else if (line === viewSelection.startLineNumber) {
+        left = this.viewport.getColumnLeft(viewSelection.startColumn, lineContent);
+        const right = this.viewport.getColumnLeft(lineContent.length + 1, lineContent);
+        width = Math.max(8, right - left + 8);
+      } else if (line === viewSelection.endLineNumber) {
+        left = 0;
+        width = this.viewport.getColumnLeft(viewSelection.endColumn, lineContent);
+      } else {
+        left = 0;
+        const right = this.viewport.getColumnLeft(lineContent.length + 1, lineContent);
+        width = Math.max(8, right + 8);
+      }
+
+      if (width > 0) {
+        rects.push({
+          top: (line - 1) * this.viewport.lineHeight,
+          left,
+          width,
+          height: this.viewport.lineHeight,
+        });
+      }
+    }
+    return rects;
   }
 
   private bindTokensProviderAsyncUpdate(provider: ILineTokensProvider | null | undefined): void {
@@ -2105,11 +2204,58 @@ export class EditorView implements IEditorTouchHost {
       }
     }
 
-    this.linesCollection.update(visible.startLineNumber, visible.endLineNumber, this.viewLineDataProvider);
+    const isWgpuActive = this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady;
+    if (!isWgpuActive) {
+      this.linesCollection.update(visible.startLineNumber, visible.endLineNumber, this.viewLineDataProvider);
+    }
 
     const pos = this.selection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
     const highlightRange = this.getActiveLineHighlightRange(pos, viewPos);
+
+    if (isWgpuActive && this.wgpuRenderer) {
+      if (!scrollOnly) {
+        this.wgpuRenderer.resetCursorBlink();
+      }
+      const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
+      const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
+      const viewSelection = this.convertModelRangeToViewRange(this.selection);
+      const selectionRects = this.computeWgpuSelectionRects(
+        viewSelection,
+        visible.startLineNumber,
+        visible.endLineNumber
+      );
+
+      this.wgpuRenderer.render({
+        viewportWidth: this.viewport.width || this.rootElement.clientWidth || 800,
+        viewportHeight: this.viewport.height || this.rootElement.clientHeight || 600,
+        scrollLeft: this.viewport.scrollLeft,
+        scrollTop: this.viewport.scrollTop,
+        gutterWidth: this.viewport.gutterWidth,
+        lineHeight: this.viewport.lineHeight,
+        charWidth: this.viewport.charWidth,
+        spaceWidth: this.viewport.spaceWidth,
+        fontFamily: this.options.fontFamily ?? 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+        fontSize: this.options.fontSize ?? 14,
+        startViewLine: visible.startLineNumber,
+        endViewLine: visible.endLineNumber,
+        totalViewLines,
+        scrollOnly,
+        getViewLineContent: (vl) => this.getViewLineContent(vl),
+        getViewLineTokens: (vl) => this.viewLineDataProvider.getLineTokens?.(vl),
+        getModelLineNumber: (vl) => this.getViewLineLocation(vl).modelLineNumber,
+        isFirstWrappedSegment: (vl) => this.getViewLineLocation(vl).outputLineIndex === 0,
+        activeViewLine: highlightRange.activeViewLine,
+        activeModelLine: pos.lineNumber,
+        isFocused: this.isFocused,
+        cursorViewLine: viewPos.lineNumber,
+        cursorPixelLeft: pixelLeft,
+        selectionRects,
+      });
+
+      this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+      return;
+    }
 
     this.updateGutter(visible.startLineNumber, visible.endLineNumber, highlightRange, pos.lineNumber);
 

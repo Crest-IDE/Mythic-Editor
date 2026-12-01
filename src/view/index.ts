@@ -19,3 +19,4 @@ export * from './TouchSelectionController';
 export * from './ViewSuggestWidget';
 export * from './SuggestController';
 export * from './EditorView';
+export * from './wgpu';

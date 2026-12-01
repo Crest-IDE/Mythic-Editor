@@ -14,6 +14,8 @@
         <span class="badge">Phase 2: Virtualized View & Input</span>
       </div>
       <div class="toolbar">
+        <button id="btn-renderer" title="Toggle DOM vs WebGPU (wgpu) Renderer" style="padding: 4px 10px; font-size: 12px; cursor: pointer; background: #3b4252; color: #88c0d0; border: 1px solid #5e81ac; border-radius: 4px;">⚡ Renderer: DOM</button>
+        <button id="btn-stress-100k" title="Load 100,000 lines for GPU scroll stress test" style="padding: 4px 10px; font-size: 12px; cursor: pointer;">🔥 100K Lines</button>
         <button id="btn-undo" title="Undo (Ctrl+Z)" style="padding: 4px 10px; font-size: 12px; cursor: pointer;">↶ Undo</button>
         <button id="btn-redo" title="Redo (Ctrl+Y)" style="padding: 4px 10px; font-size: 12px; cursor: pointer;">↷ Redo</button>
         <label for="sample-select" style="font-size: 13px; color: var(--text-muted); margin-left: 8px;">Sample:</label>
@@ -38,6 +40,29 @@
       </div>
 
       <div class="sidebar">
+        <!-- WebGPU Telemetry -->
+        <div class="section">
+          <h3>WebGPU (wgpu) Telemetry</h3>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-label">Backend</div>
+              <div id="wgpu-status" class="stat-value" style="font-size: 12px; color: #94a3b8;">DOM Mode</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">FPS / Frame</div>
+              <div id="wgpu-fps" class="stat-value" style="font-size: 12px; color: #38bdf8;">-</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Draws / Inst</div>
+              <div id="wgpu-draws" class="stat-value" style="font-size: 12px; color: #a78bfa;">-</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Glyph Atlas</div>
+              <div id="wgpu-atlas" class="stat-value" style="font-size: 12px; color: #34d399;">-</div>
+            </div>
+          </div>
+        </div>
+
         <!-- Buffer Stats -->
         <div class="section">
           <h3>Buffer Metrics</h3>
