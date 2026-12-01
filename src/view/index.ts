@@ -16,4 +16,6 @@ export * from './RangeUtil';
 export * from './InputController';
 export * from './AutoClosingPairs';
 export * from './TouchSelectionController';
+export * from './ViewSuggestWidget';
+export * from './SuggestController';
 export * from './EditorView';

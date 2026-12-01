@@ -449,6 +449,201 @@
   background-color: var(--mythic-deco-line-bg, rgba(255, 200, 50, 0.14));
 }
 
+/* Native Suggest / Completion Popup Widget */
+.mythic-suggest-widget {
+  display: none;
+  flex-direction: column;
+  position: absolute;
+  top: 0;
+  left: 0;
+  min-width: 220px;
+  max-width: 360px;
+  z-index: 2500;
+  border: 1px solid var(--mythic-toolbar-border, #334155);
+  border-radius: 6px;
+  background: var(--mythic-toolbar-bg, #1e293b);
+  color: var(--mythic-editor-fg, #e2e8f0);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+  will-change: transform;
+}
+
+.mythic-suggest-widget.visible {
+  display: flex;
+}
+
+.mythic-suggest-main {
+  display: flex;
+  align-items: flex-start;
+  position: relative;
+}
+
+.mythic-suggest-list {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+  overscroll-behavior: contain;
+}
+
+.mythic-suggest-scroll-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.mythic-suggest-rows {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.mythic-suggest-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 28px 0 8px;
+  box-sizing: border-box;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.mythic-suggest-row:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.mythic-suggest-row.focused {
+  background: var(--mythic-selection-bg, rgba(56, 189, 248, 0.25));
+  color: #ffffff;
+}
+
+.mythic-suggest-kind {
+  flex-shrink: 0;
+  min-width: 24px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
+  text-transform: uppercase;
+  background: rgba(148, 163, 184, 0.18);
+  color: #94a3b8;
+}
+
+.mythic-suggest-kind-function,
+.mythic-suggest-kind-method {
+  background: rgba(168, 85, 247, 0.2);
+  color: #c084fc;
+}
+
+.mythic-suggest-kind-keyword {
+  background: rgba(236, 72, 153, 0.18);
+  color: #f472b6;
+}
+
+.mythic-suggest-kind-snippet {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+}
+
+.mythic-suggest-kind-variable,
+.mythic-suggest-kind-property,
+.mythic-suggest-kind-field {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.mythic-suggest-kind-class,
+.mythic-suggest-kind-interface,
+.mythic-suggest-kind-type {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+
+.mythic-suggest-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.mythic-suggest-highlight {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.mythic-suggest-detail {
+  flex-shrink: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.mythic-suggest-info-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--mythic-toolbar-border, #334155);
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.65);
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  z-index: 2;
+}
+
+.mythic-suggest-info-btn.active {
+  color: #38bdf8;
+  border-color: #38bdf8;
+}
+
+.mythic-suggest-details {
+  padding: 6px 10px;
+  border-top: 1px solid var(--mythic-toolbar-border, #334155);
+  background: rgba(15, 23, 42, 0.72);
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.mythic-suggest-details-title {
+  font-weight: 600;
+  color: #e2e8f0;
+  margin-bottom: 2px;
+}
+
+.mythic-suggest-details-body {
+  color: #94a3b8;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 600px) {
+  .mythic-suggest-widget {
+    min-width: 190px;
+    font-size: 14px;
+  }
+
+  .mythic-suggest-row {
+    padding: 0 30px 0 10px;
+  }
+}
+
 .mythic-deco-squiggle {
   position: absolute;
   border-bottom: 2px wavy var(--mythic-deco-squiggle-fg, #f87171);

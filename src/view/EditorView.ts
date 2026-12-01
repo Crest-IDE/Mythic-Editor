@@ -41,6 +41,9 @@ import { FoldingModel } from '../core/language/FoldingModel';
 import { FoldingRegions } from '../core/language/FoldingRanges';
 import { computeRanges } from '../core/language/IndentRangeProvider';
 import type { FoldingMarkers } from '../core/language/languageConfiguration';
+import type { IDisposable } from '../core/suggest/CancellationToken';
+import type { ICompletionProvider, ISuggestOptions } from '../core/suggest/CompletionTypes';
+import { SuggestController, type ITransactionalEditItem } from './SuggestController';
 import './editor.css';
 
 export interface IEditorEdit {
@@ -77,6 +80,7 @@ export interface IEditorOptions {
   wordBreak?: WordBreakMode;
   folding?: boolean;
   lineNumbers?: LineNumbersMode;
+  suggest?: ISuggestOptions;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -87,6 +91,7 @@ export class EditorView implements IEditorTouchHost {
   private readonly canvas: HTMLElement;
   private readonly linesContent: HTMLElement;
   readonly touchSelectionController: TouchSelectionController;
+  readonly suggestController: SuggestController;
 
   buffer: ITextBuffer;
   private viewport: Viewport;
@@ -224,6 +229,9 @@ export class EditorView implements IEditorTouchHost {
       onEnter: () => this.handleEnter(),
       onTab: () => this.handleType('    '),
       onArrow: (dir, shift) => this.handleArrow(dir, shift),
+      onBeforeKeyDown: (e) => this.suggestController.handleKeyDown(e),
+      onCompositionStart: () => this.suggestController.onDidCompositionStart(),
+      onCompositionEnd: () => this.suggestController.onDidCompositionEnd(),
       onSave: () => this.options.onSave?.(this.buffer.getText()),
       onUndo: () => this.undo(),
       onRedo: () => this.redo()
@@ -244,9 +252,33 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.appendChild(this.scrollContainer);
     targetElement.appendChild(this.rootElement);
 
-    // 5. Setup Listeners & Mobile Touch Controller
+    // 5. Setup Listeners, Mobile Touch Controller & Suggest Controller
     this.bindEvents();
     this.touchSelectionController = new TouchSelectionController(this);
+    this.suggestController = new SuggestController(
+      {
+        getBuffer: () => this.buffer,
+        getSelection: () => this.selection,
+        getLanguageId: () => this.languageId,
+        hasFocus: () => this.isFocused,
+        getOptions: () => this.options.suggest ?? {},
+        getWordAtPosition: (pos) => this.getWordAtPosition(pos),
+        getTokensProvider: () => this.linesCollection.getTokensProvider(),
+        getScrolledVisiblePosition: (pos) => this.getScrolledVisiblePosition(pos),
+        getViewportBounds: () => ({
+          width: this.viewport.width || this.rootElement.clientWidth || 800,
+          height: this.viewport.height || this.rootElement.clientHeight || 600
+        }),
+        getIndentationSettings: () => ({
+          tabSize: this.tabSize,
+          insertSpaces: true
+        }),
+        setSelection: (sel) => this.setSelection(sel),
+        applyTransactionalEdit: (edits, finalSelection, undoStopBefore, undoStopAfter) =>
+          this.applyTransactionalEdit(edits, finalSelection, undoStopBefore, undoStopAfter)
+      },
+      this.rootElement
+    );
 
     // 6. Initial Layout & Render (set dimensions before computing wraps so we only wrap once)
     const initRect = this.rootElement.getBoundingClientRect();
@@ -380,6 +412,7 @@ export class EditorView implements IEditorTouchHost {
     this.lastUpdatedTokensBuffer = null;
     this.editStack.clear();
     this.foldingModel.clear();
+    this.suggestController.onDidBufferChange();
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
@@ -498,10 +531,137 @@ export class EditorView implements IEditorTouchHost {
       this.linesCollection.refresh(this.viewLineDataProvider);
     }
     this.render();
+    this.suggestController.onDidLanguageChange();
   }
 
   getLanguageId(): string {
     return this.languageId;
+  }
+
+  // --- Public Suggest & Snippet API ---
+  registerCompletionProvider(
+    provider: ICompletionProvider,
+    languageIds: string[] | string = '*'
+  ): IDisposable {
+    return this.suggestController.registerCompletionProvider(provider, languageIds);
+  }
+
+  triggerSuggest(triggerCharacter?: string): void {
+    this.suggestController.triggerSuggest(triggerCharacter);
+  }
+
+  acceptSuggestion(): boolean {
+    return this.suggestController.acceptSuggestion();
+  }
+
+  dismissSuggest(): void {
+    this.suggestController.cancelSuggest();
+  }
+
+  insertSnippet(template: string): void {
+    this.suggestController.insertSnippet(template);
+  }
+
+  getSuggestController(): SuggestController {
+    return this.suggestController;
+  }
+
+  private applyTransactionalEdit(
+    edits: ITransactionalEditItem[],
+    finalSelection: Selection,
+    undoStopBefore: boolean,
+    undoStopAfter: boolean
+  ): number[] {
+    if (edits.length === 0) {
+      this.setSelection(finalSelection);
+      return [];
+    }
+
+    if (undoStopBefore) {
+      this.editStack.pushStackElement();
+    }
+
+    const beforeSelection = this.selection;
+    const prevLineCount = this.buffer.getLineCount();
+
+    const sortedEdits = [...edits].sort((a, b) => {
+      if (a.range.startLineNumber !== b.range.startLineNumber) {
+        return a.range.startLineNumber - b.range.startLineNumber;
+      }
+      return a.range.startColumn - b.range.startColumn;
+    });
+
+    const snapshots = sortedEdits.map(edit => {
+      const startPos = new Position(edit.range.startLineNumber, edit.range.startColumn);
+      const endPos = new Position(edit.range.endLineNumber, edit.range.endColumn);
+      const origStart = this.buffer.getOffsetAt(startPos);
+      const origEnd = this.buffer.getOffsetAt(endPos);
+      const oldText = this.buffer.getValueInRange(edit.range);
+      return { origStart, origEnd, oldText, newText: edit.text };
+    });
+
+    let offsetDelta = 0;
+    const appliedStartOffsets: number[] = [];
+    const treeEdits: ITreeSitterEdit[] = [];
+    let minChangedLine = Number.MAX_SAFE_INTEGER;
+
+    for (const snap of snapshots) {
+      const startOffset = snap.origStart + offsetDelta;
+      const oldEndOffset = snap.origEnd + offsetDelta;
+      const startPos = this.buffer.getPositionAt(startOffset);
+      const oldEndPos = this.buffer.getPositionAt(oldEndOffset);
+      minChangedLine = Math.min(minChangedLine, startPos.lineNumber);
+
+      const beforeLen = this.buffer.getLength();
+      if (snap.oldText.length > 0) {
+        this.buffer.delete(startOffset, snap.oldText.length);
+      }
+      if (snap.newText.length > 0) {
+        this.buffer.insert(startOffset, snap.newText);
+      }
+      const insertedLen = this.buffer.getLength() - beforeLen + snap.oldText.length;
+      const newEndOffset = startOffset + insertedLen;
+      const newEndPos = this.buffer.getPositionAt(newEndOffset);
+
+      treeEdits.push({
+        startIndex: startOffset,
+        oldEndIndex: oldEndOffset,
+        newEndIndex: newEndOffset,
+        startPosition: { row: startPos.lineNumber - 1, column: startPos.column - 1 },
+        oldEndPosition: { row: oldEndPos.lineNumber - 1, column: oldEndPos.column - 1 },
+        newEndPosition: { row: newEndPos.lineNumber - 1, column: newEndPos.column - 1 }
+      });
+
+      this.editStack.pushEdit(
+        beforeSelection,
+        finalSelection,
+        new TextChange(startOffset, snap.oldText, startOffset, snap.newText)
+      );
+      appliedStartOffsets.push(startOffset);
+      offsetDelta += insertedLen - snap.oldText.length;
+    }
+
+    if (undoStopAfter) {
+      this.editStack.pushStackElement();
+    }
+
+    this.applySelectionState(finalSelection);
+    const endModelLineAfter = Math.max(
+      minChangedLine === Number.MAX_SAFE_INTEGER ? 1 : minChangedLine,
+      finalSelection.positionLineNumber,
+      finalSelection.selectionStartLineNumber
+    );
+    this.refreshLines({
+      startModelLine: minChangedLine === Number.MAX_SAFE_INTEGER ? 1 : minChangedLine,
+      prevLineCount,
+      endModelLineAfter,
+      treeEdits
+    });
+    this.updateCanvasHeight();
+    this.render();
+    this.options.onDidChangeContent?.(this.buffer);
+
+    return appliedStartOffsets;
   }
 
   toggleLineComment(): boolean {
@@ -1594,8 +1754,27 @@ export class EditorView implements IEditorTouchHost {
         this.handleArrow('right', false);
         return true;
       case 'TAB':
-        this.handleType('  ');
+        if (this.suggestController.isSuggestWidgetVisible) {
+          this.suggestController.acceptSuggestion();
+        } else if (this.suggestController.isInSnippet) {
+          const nextSel = this.suggestController.snippetSession.nextTabStop(this.buffer);
+          if (nextSel) {
+            this.setSelection(nextSel);
+          }
+        } else {
+          this.handleType('  ');
+        }
         return true;
+      case 'ESCAPE':
+        if (this.suggestController.isSuggestWidgetVisible) {
+          this.suggestController.cancelSuggest();
+          return true;
+        }
+        if (this.suggestController.isInSnippet) {
+          this.suggestController.snippetSession.cancel();
+          return true;
+        }
+        return false;
       case 'ENTER':
         this.handleEnter();
         return true;
@@ -1694,7 +1873,16 @@ export class EditorView implements IEditorTouchHost {
   }
 
   updateOptions(newOptions: Partial<IEditorOptions>): void {
-    this.options = { ...this.options, ...newOptions };
+    this.options = {
+      ...this.options,
+      ...newOptions,
+      suggest: newOptions.suggest
+        ? { ...(this.options.suggest ?? {}), ...newOptions.suggest }
+        : this.options.suggest
+    };
+    if (newOptions.suggest !== undefined) {
+      this.suggestController.refreshOptions();
+    }
     if (newOptions.renderLineHighlight !== undefined) {
       this.setRenderLineHighlight(newOptions.renderLineHighlight);
     }
@@ -1970,11 +2158,13 @@ export class EditorView implements IEditorTouchHost {
             this.scrollRafId = null;
             this.render(true);
             this.touchSelectionController?.scheduleUiUpdate();
+            this.suggestController.onDidScroll();
           });
         }
       } else {
         this.render(true);
         this.touchSelectionController?.scheduleUiUpdate();
+        this.suggestController.onDidScroll();
       }
     });
 
@@ -1987,13 +2177,14 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.addEventListener('mousedown', (e: MouseEvent) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget')) {
         return;
       }
       this.isPointerDown = true;
       const pos = getPosFromEvent(e.clientX, e.clientY);
       this.selectionAnchor = pos;
       this.setSelection(new Selection(pos.lineNumber, pos.column, pos.lineNumber, pos.column));
+      this.suggestController.onDidChangeSelection(this.selection, 'pointer');
       this.inputController.focus();
     });
 
@@ -2016,7 +2207,7 @@ export class EditorView implements IEditorTouchHost {
 
     this.rootElement.addEventListener('click', (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget')) {
         return;
       }
       if (target?.closest?.('.mythic-inline-folded')) {
@@ -2028,6 +2219,7 @@ export class EditorView implements IEditorTouchHost {
       this.editStack.pushStackElement();
       const pos = getPosFromEvent(e.clientX, e.clientY);
       this.setSelection(new Selection(pos.lineNumber, pos.column, pos.lineNumber, pos.column));
+      this.suggestController.onDidChangeSelection(this.selection, 'pointer');
       this.inputController.focus();
     });
 
@@ -2039,6 +2231,7 @@ export class EditorView implements IEditorTouchHost {
     this.inputController.textArea.addEventListener('blur', () => {
       this.isFocused = false;
       this.updateLineHighlightState();
+      this.suggestController.onDidBlur();
     });
   }
 
@@ -2294,6 +2487,8 @@ export class EditorView implements IEditorTouchHost {
 
   // --- Public Undo / Redo API (Monaco Port) ---
   undo(): boolean {
+    this.suggestController.cancelSuggest();
+    this.suggestController.snippetSession.cancel();
     const prevLineCount = this.buffer.getLineCount();
     const prevSingleLine = this.selection.isEmpty() ? this.selection.positionLineNumber : -1;
     const beforeSelection = this.editStack.undo(this.buffer);
@@ -2319,6 +2514,8 @@ export class EditorView implements IEditorTouchHost {
   }
 
   redo(): boolean {
+    this.suggestController.cancelSuggest();
+    this.suggestController.snippetSession.cancel();
     const prevLineCount = this.buffer.getLineCount();
     const prevSingleLine = this.selection.isEmpty() ? this.selection.positionLineNumber : -1;
     const afterSelection = this.editStack.redo(this.buffer);
@@ -2359,6 +2556,9 @@ export class EditorView implements IEditorTouchHost {
     const startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
     let endModelLineAfter = startModelLine;
     let treeEdit: ITreeSitterEdit | undefined;
+    let editOffset = 0;
+    let editOldLen = 0;
+    let editNewLen = 0;
 
     if (!this.selection.isEmpty()) {
       const selStart = this.selection.getStartPosition();
@@ -2394,6 +2594,8 @@ export class EditorView implements IEditorTouchHost {
           this.updateCanvasHeight();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
+          this.suggestController.onDidBufferEdit(startOffset, selectedText.length, insertedLen, 'type');
+          this.suggestController.onDidType(text);
           return;
         }
       }
@@ -2403,6 +2605,9 @@ export class EditorView implements IEditorTouchHost {
       const startOffset = this.buffer.getOffsetAt(selStart);
       this.buffer.applyEdit(this.selection, text);
       const insertedLen = this.buffer.getLength() - prevDocLength + selectedText.length;
+      editOffset = startOffset;
+      editOldLen = selectedText.length;
+      editNewLen = insertedLen;
       const newPos = this.buffer.getPositionAt(startOffset + insertedLen);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       endModelLineAfter = newPos.lineNumber;
@@ -2427,6 +2632,7 @@ export class EditorView implements IEditorTouchHost {
       if (text.length === 1 && AutoClosingPairs.isOvertype(text, charAfter, charBefore)) {
         this.editStack.pushStackElement();
         this.setSelection(new Selection(pos.lineNumber, pos.column + 1, pos.lineNumber, pos.column + 1));
+        this.suggestController.onDidType(text);
         return;
       }
 
@@ -2455,6 +2661,8 @@ export class EditorView implements IEditorTouchHost {
           this.updateCanvasHeight();
           this.render();
           this.options.onDidChangeContent?.(this.buffer);
+          this.suggestController.onDidBufferEdit(offset, 0, insertText.length, 'type');
+          this.suggestController.onDidType(text);
           return;
         }
       }
@@ -2463,6 +2671,9 @@ export class EditorView implements IEditorTouchHost {
       const offset = this.buffer.getOffsetAt(pos);
       this.buffer.insert(offset, text);
       const insertedLen = this.buffer.getLength() - prevDocLength;
+      editOffset = offset;
+      editOldLen = 0;
+      editNewLen = insertedLen;
       const newPos = this.buffer.getPositionAt(offset + insertedLen);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       endModelLineAfter = newPos.lineNumber;
@@ -2481,6 +2692,8 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
+    this.suggestController.onDidBufferEdit(editOffset, editOldLen, editNewLen, 'type');
+    this.suggestController.onDidType(text);
   }
 
   public handleDeleteBackward(): void {
@@ -2489,6 +2702,8 @@ export class EditorView implements IEditorTouchHost {
     let startModelLine = Math.min(beforeSelection.selectionStartLineNumber, beforeSelection.positionLineNumber);
     let endModelLineAfter = startModelLine;
     let treeEdit: ITreeSitterEdit | undefined;
+    let editOffset = 0;
+    let editOldLen = 0;
 
     if (!this.selection.isEmpty()) {
       const selStart = this.selection.getStartPosition();
@@ -2496,6 +2711,8 @@ export class EditorView implements IEditorTouchHost {
       const startOffset = this.buffer.getOffsetAt(selStart);
       const selectedText = this.buffer.getValueInRange(this.selection);
       this.buffer.deleteRange(this.selection);
+      editOffset = startOffset;
+      editOldLen = selectedText.length;
       const newPos = this.buffer.getPositionAt(startOffset);
       const newSelection = new Selection(newPos.lineNumber, newPos.column, newPos.lineNumber, newPos.column);
       startModelLine = newPos.lineNumber;
@@ -2544,6 +2761,7 @@ export class EditorView implements IEditorTouchHost {
         this.updateCanvasHeight();
         this.render();
         this.options.onDidChangeContent?.(this.buffer);
+        this.suggestController.onDidBufferEdit(offset - 1, 2, 0, 'deleteLeft');
         return;
       }
 
@@ -2562,6 +2780,8 @@ export class EditorView implements IEditorTouchHost {
         deleteCount = Math.max(1, deletedText.length);
       }
       const adjustedOffset = offset - deleteCount;
+      editOffset = adjustedOffset;
+      editOldLen = deleteCount;
 
       this.buffer.delete(adjustedOffset, deleteCount);
       const newPos = this.buffer.getPositionAt(adjustedOffset);
@@ -2583,6 +2803,7 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
+    this.suggestController.onDidBufferEdit(editOffset, editOldLen, 0, 'deleteLeft');
   }
 
   private handleDeleteForward(): void {
@@ -2634,9 +2855,13 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
+    this.suggestController.onDidBufferEdit(offset, deleteCount, 0, 'other');
   }
 
   private handleEnter(): void {
+    if (this.suggestController.handleEnter()) {
+      return;
+    }
     this.editStack.pushStackElement();
     const beforeSelection = this.selection;
     const prevLineCount = this.buffer.getLineCount();
@@ -2732,6 +2957,7 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
+    this.suggestController.onDidBufferEdit(editOffset, totalDeleteCount, insertedLen, 'other');
   }
 
   private handleArrow(direction: 'left' | 'right' | 'up' | 'down', expandSelection: boolean): void {
@@ -2813,5 +3039,6 @@ export class EditorView implements IEditorTouchHost {
     } else {
       this.setSelection(new Selection(targetPos.lineNumber, targetPos.column, targetPos.lineNumber, targetPos.column));
     }
+    this.suggestController.onDidChangeSelection(this.selection, 'keyboard');
   }
 }

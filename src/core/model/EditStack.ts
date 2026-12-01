@@ -121,14 +121,14 @@ export class EditStack {
 
     const element = this._undoStack.pop()!;
 
-    // Apply inverse edits in reverse order
+    // Apply inverse edits in reverse order (newPosition reflects prior edits in the transaction)
     for (let i = element.changes.length - 1; i >= 0; i--) {
       const change = element.changes[i];
       if (change.newLength > 0) {
-        buffer.delete(change.oldPosition, change.newLength);
+        buffer.delete(change.newPosition, change.newLength);
       }
       if (change.oldLength > 0) {
-        buffer.insert(change.oldPosition, change.oldText);
+        buffer.insert(change.newPosition, change.oldText);
       }
     }
 
@@ -149,14 +149,14 @@ export class EditStack {
 
     const element = this._redoStack.pop()!;
 
-    // Apply forward edits
+    // Apply forward edits (newPosition reflects prior edits in the transaction)
     for (let i = 0; i < element.changes.length; i++) {
       const change = element.changes[i];
       if (change.oldLength > 0) {
-        buffer.delete(change.oldPosition, change.oldLength);
+        buffer.delete(change.newPosition, change.oldLength);
       }
       if (change.newLength > 0) {
-        buffer.insert(change.oldPosition, change.newText);
+        buffer.insert(change.newPosition, change.newText);
       }
     }
 

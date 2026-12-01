@@ -18,6 +18,9 @@ export interface IInputEvents {
   onEnter: () => void;
   onTab: () => void;
   onArrow: (direction: 'left' | 'right' | 'up' | 'down', expandSelection: boolean) => void;
+  onBeforeKeyDown?: (e: KeyboardEvent) => boolean;
+  onCompositionStart?: () => void;
+  onCompositionEnd?: (data?: string) => void;
   onSave?: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
@@ -88,6 +91,10 @@ export class InputController {
     let beforeInputHandled = false;
     // Keyboard events
     this.textArea.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (!this.isComposing && this.events.onBeforeKeyDown?.(e)) {
+        return;
+      }
+
       if (e.ctrlKey || e.metaKey) {
         if (e.key === 's' || e.key === 'S') {
           e.preventDefault();
@@ -151,6 +158,7 @@ export class InputController {
     // Composition events (Gboard / Android IME)
     this.textArea.addEventListener('compositionstart', () => {
       this.isComposing = true;
+      this.events.onCompositionStart?.();
     });
 
     this.textArea.addEventListener('compositionend', (e: CompositionEvent) => {
@@ -158,6 +166,7 @@ export class InputController {
       if (e.data) {
         this.events.onType(e.data);
       }
+      this.events.onCompositionEnd?.(e.data);
       this.textArea.value = '';
     });
 
