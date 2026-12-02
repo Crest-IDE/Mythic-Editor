@@ -5,7 +5,7 @@
  */
 
 import { ILineToken } from '../RenderedLinesCollection';
-import { forEachGrapheme, GlyphAtlas } from './GlyphAtlas';
+import { forEachGrapheme, GlyphAtlas, isPrintableAsciiOrTab } from './GlyphAtlas';
 import { InstanceBuffer } from './InstanceBuffer';
 import { WebGPUBackend, WgpuDrawPass } from './WebGPUBackend';
 import { packColor } from './wgpuTypes';
@@ -32,6 +32,7 @@ export interface WgpuRenderSnapshot {
   lineHeight: number;
   charWidth: number;
   spaceWidth: number;
+  tabSize?: number;
   fontFamily: string;
   fontSize: number;
 
@@ -39,6 +40,8 @@ export interface WgpuRenderSnapshot {
   endViewLine: number;
   totalViewLines: number;
   scrollOnly?: boolean;
+  /** Monotonic content/token/layout revision; unchanged revisions reuse static glyph buffers across caret moves. */
+  contentVersion?: number;
   getViewLineContent: (viewLine: number) => string;
   getViewLineTokens: (viewLine: number) => ILineToken[] | undefined;
   getModelLineNumber: (viewLine: number) => number;
@@ -88,8 +91,12 @@ export class WebGPUViewRenderer {
   readonly canvas: HTMLCanvasElement;
   private backend = new WebGPUBackend();
   private atlas: GlyphAtlas;
-  private rectBuffer = new InstanceBuffer(5, 512);
-  private glyphBuffer = new InstanceBuffer(10, 4096);
+
+  // Split buffers: dynamic overlays (cursor/selection/active line) are isolated from static text & gutter
+  private overlayRectBuffer = new InstanceBuffer(5, 128);
+  private contentGlyphBuffer = new InstanceBuffer(10, 4096);
+  private gutterRectBuffer = new InstanceBuffer(5, 8);
+  private gutterGlyphBuffer = new InstanceBuffer(10, 512);
 
   private status: WgpuTelemetry['status'] = 'uninitialized';
   private errorMessage: string | undefined;
@@ -101,21 +108,47 @@ export class WebGPUViewRenderer {
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
   private lastSnapshot: WgpuRenderSnapshot | null = null;
 
-  // Overscan window cache for zero-upload pure scrolling
+  // Overscan window cache for zero-upload scrolling & caret navigation
   private static readonly OVERSCAN_LINES = 40;
   private static readonly OVERSCAN_EDIT_LINES = 4;
+  private static readonly HORIZ_OVERSCAN_PX = 512;
+  private static readonly HORIZ_MARGIN_PX = 32;
+
   private cachedStartLine = -1;
   private cachedEndLine = -1;
   private cachedGutterWidth = -1;
+  private cachedViewportWidth = -1;
   private cachedViewportHeight = -1;
-  private cachedContentRectFirst = 0;
-  private cachedContentRectCount = 0;
-  private cachedContentGlyphFirst = 0;
-  private cachedContentGlyphCount = 0;
-  private cachedGutterRectFirst = 0;
-  private cachedGutterRectCount = 0;
-  private cachedGutterGlyphFirst = 0;
-  private cachedGutterGlyphCount = 0;
+  private cachedLineHeight = -1;
+  private cachedCharWidth = -1;
+  private cachedSpaceWidth = -1;
+  private cachedTabSize = -1;
+  private cachedContentVersion: number | undefined = undefined;
+  private cachedActiveModelLine = -1;
+
+  // Horizontal culling bounds when any visible/overscan line exceeds viewport + overscan
+  private cachedHasHorizCull = false;
+  private cachedHorizMinScrollLeft = 0;
+  private cachedHorizMaxScrollRight = 0;
+
+  // Gutter background rect cache
+  private cachedGutterRectW = -1;
+  private cachedGutterRectH = -1;
+
+  // Maps modelLine -> (firstGlyph * 1024 + glyphCount) for O(1) active-line recoloring
+  private gutterLinePackMap = new Map<number, number>();
+
+  // Overlay rect cache so pure scrolls don't rebuild or re-upload cursor/selection rects
+  private cachedOverlayValid = false;
+  private cachedOverlayActiveViewLine = -1;
+  private cachedOverlayCursorViewLine = -1;
+  private cachedOverlayCursorLeft = -1;
+  private cachedOverlayFocused = false;
+  private cachedOverlayBlinkOn = true;
+  private cachedOverlayGutterW = -1;
+  private cachedOverlayLineH = -1;
+  private cachedOverlayContentW = 0;
+  private cachedOverlaySelSnap: Array<{ top: number; left: number; width: number; height: number }> = [];
 
   constructor(onTelemetry?: (t: WgpuTelemetry) => void) {
     this.onTelemetry = onTelemetry;
@@ -175,12 +208,105 @@ export class WebGPUViewRenderer {
     this.blinkTimer = setInterval(() => {
       if (this.status !== 'ready' || !this.lastSnapshot?.isFocused) return;
       this.cursorBlinkOn = !this.cursorBlinkOn;
-      this.render({ ...this.lastSnapshot, scrollOnly: false });
+      this.renderOverlayOnly(this.lastSnapshot);
     }, 530);
   }
 
   resetCursorBlink(): void {
     this.cursorBlinkOn = true;
+  }
+
+  private renderOverlayOnly(snapshot: WgpuRenderSnapshot): void {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.syncOverlayRects(snapshot, this.cachedStartLine, this.cachedEndLine);
+    const stats = this.submitPasses(snapshot);
+    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.recordFrameTiming(t1, Math.max(0.01, t1 - t0));
+    this.emitTelemetry(Math.max(0.01, t1 - t0), stats.drawCalls, stats.uploadedBytes);
+  }
+
+  private selectionRectsEqual(
+    a: Array<{ top: number; left: number; width: number; height: number }>,
+    b: Array<{ top: number; left: number; width: number; height: number }>
+  ): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (
+        a[i].top !== b[i].top ||
+        a[i].left !== b[i].left ||
+        a[i].width !== b[i].width ||
+        a[i].height !== b[i].height
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private syncOverlayRects(snapshot: WgpuRenderSnapshot, packStart: number, packEnd: number): void {
+    const { viewportWidth, scrollLeft, gutterWidth, lineHeight, selectionRects } = snapshot;
+    const minNeededContentW = Math.max(viewportWidth - gutterWidth, scrollLeft + viewportWidth + 4096, 16384);
+    const activeInWindow = snapshot.activeViewLine >= packStart && snapshot.activeViewLine <= packEnd;
+    const effectiveActiveLine = activeInWindow ? snapshot.activeViewLine : -1;
+
+    if (
+      this.cachedOverlayValid &&
+      this.cachedOverlayActiveViewLine === effectiveActiveLine &&
+      this.cachedOverlayCursorViewLine === snapshot.cursorViewLine &&
+      this.cachedOverlayCursorLeft === snapshot.cursorPixelLeft &&
+      this.cachedOverlayFocused === snapshot.isFocused &&
+      this.cachedOverlayBlinkOn === this.cursorBlinkOn &&
+      this.cachedOverlayGutterW === gutterWidth &&
+      this.cachedOverlayLineH === lineHeight &&
+      this.cachedOverlayContentW >= minNeededContentW &&
+      this.selectionRectsEqual(this.cachedOverlaySelSnap, selectionRects)
+    ) {
+      return;
+    }
+
+    this.overlayRectBuffer.reset();
+    if (activeInWindow) {
+      const y = (snapshot.activeViewLine - 1) * lineHeight;
+      this.overlayRectBuffer.pushRect(gutterWidth, y, minNeededContentW, lineHeight, COLOR_LINE_HIGHLIGHT);
+    }
+
+    for (let i = 0; i < selectionRects.length; i++) {
+      const sel = selectionRects[i];
+      this.overlayRectBuffer.pushRect(gutterWidth + sel.left, sel.top, sel.width, sel.height, COLOR_SELECTION);
+    }
+
+    if (snapshot.isFocused && this.cursorBlinkOn) {
+      const cy = (snapshot.cursorViewLine - 1) * lineHeight;
+      this.overlayRectBuffer.pushRect(gutterWidth + snapshot.cursorPixelLeft, cy, 2, lineHeight, COLOR_CURSOR);
+    }
+
+    this.cachedOverlayValid = true;
+    this.cachedOverlayActiveViewLine = effectiveActiveLine;
+    this.cachedOverlayCursorViewLine = snapshot.cursorViewLine;
+    this.cachedOverlayCursorLeft = snapshot.cursorPixelLeft;
+    this.cachedOverlayFocused = snapshot.isFocused;
+    this.cachedOverlayBlinkOn = this.cursorBlinkOn;
+    this.cachedOverlayGutterW = gutterWidth;
+    this.cachedOverlayLineH = lineHeight;
+    this.cachedOverlayContentW = minNeededContentW;
+    if (selectionRects.length === 0) {
+      if (this.cachedOverlaySelSnap.length > 0) this.cachedOverlaySelSnap = [];
+    } else {
+      this.cachedOverlaySelSnap = selectionRects.map((r) => ({ ...r }));
+    }
+  }
+
+  private recolorGutterModelLine(modelLine: number, color: number): void {
+    const packed = this.gutterLinePackMap.get(modelLine);
+    if (packed === undefined) return;
+    const first = Math.floor(packed / 1024);
+    const count = packed % 1024;
+    if (count <= 0) return;
+    const u32 = this.gutterGlyphBuffer.u32;
+    for (let k = 0; k < count; k++) {
+      u32[(first + k) * 10 + 8] = color;
+    }
+    this.gutterGlyphBuffer.markDirtyFrom(first);
   }
 
   render(snapshot: WgpuRenderSnapshot): void {
@@ -199,118 +325,198 @@ export class WebGPUViewRenderer {
       viewportWidth,
       viewportHeight,
       scrollLeft,
-      scrollTop,
       gutterWidth,
       lineHeight,
+      charWidth,
       spaceWidth,
       startViewLine,
       endViewLine,
       totalViewLines,
     } = snapshot;
+    const tabSize = Math.max(1, snapshot.tabSize ?? 2);
 
-    const cacheHit =
-      Boolean(snapshot.scrollOnly) &&
+    const contentVersionMatches =
+      snapshot.contentVersion !== undefined
+        ? snapshot.contentVersion === this.cachedContentVersion
+        : Boolean(snapshot.scrollOnly);
+
+    const horizHit =
+      !this.cachedHasHorizCull ||
+      (viewportWidth === this.cachedViewportWidth &&
+        scrollLeft >= this.cachedHorizMinScrollLeft &&
+        scrollLeft + viewportWidth <= this.cachedHorizMaxScrollRight);
+
+    const staticHit =
+      contentVersionMatches &&
       !resized &&
       !atlasReconfigured &&
+      horizHit &&
       this.cachedStartLine >= 1 &&
       startViewLine >= this.cachedStartLine &&
       endViewLine <= this.cachedEndLine &&
       gutterWidth === this.cachedGutterWidth &&
-      viewportHeight === this.cachedViewportHeight;
+      viewportHeight === this.cachedViewportHeight &&
+      lineHeight === this.cachedLineHeight &&
+      charWidth === this.cachedCharWidth &&
+      spaceWidth === this.cachedSpaceWidth &&
+      tabSize === this.cachedTabSize;
 
-    if (!cacheHit) {
-      this.rectBuffer.reset();
-      this.glyphBuffer.reset();
-
-      const overscan = snapshot.scrollOnly
-        ? WebGPUViewRenderer.OVERSCAN_LINES
-        : WebGPUViewRenderer.OVERSCAN_EDIT_LINES;
+    if (!staticHit) {
+      const isEdit =
+        snapshot.contentVersion !== undefined
+          ? snapshot.contentVersion !== this.cachedContentVersion
+          : !snapshot.scrollOnly;
+      const overscan = isEdit ? WebGPUViewRenderer.OVERSCAN_EDIT_LINES : WebGPUViewRenderer.OVERSCAN_LINES;
       const packStart = Math.max(1, startViewLine - overscan);
       const packEnd = Math.min(Math.max(1, totalViewLines), endViewLine + overscan);
 
-      // 1. Content Rects (active line, selection, cursor)
-      const contentRectFirst = this.rectBuffer.count;
-      const contentWidth = Math.max(viewportWidth - gutterWidth, 16384);
+      // 1. Content Glyphs (overscan lines + syntax tokens + horizontal viewport culling)
+      this.contentGlyphBuffer.reset();
+      const cullMinX = gutterWidth + scrollLeft - WebGPUViewRenderer.HORIZ_OVERSCAN_PX;
+      const cullMaxX = gutterWidth + scrollLeft + viewportWidth + WebGPUViewRenderer.HORIZ_OVERSCAN_PX;
+      let anyLineHorizCulled = false;
 
-      if (snapshot.activeViewLine >= packStart && snapshot.activeViewLine <= packEnd) {
-        const y = (snapshot.activeViewLine - 1) * lineHeight;
-        this.rectBuffer.pushRect(gutterWidth, y, contentWidth, lineHeight, COLOR_LINE_HIGHLIGHT);
-      }
-
-      for (const sel of snapshot.selectionRects) {
-        this.rectBuffer.pushRect(gutterWidth + sel.left, sel.top, sel.width, sel.height, COLOR_SELECTION);
-      }
-
-      if (snapshot.isFocused && this.cursorBlinkOn) {
-        const cy = (snapshot.cursorViewLine - 1) * lineHeight;
-        this.rectBuffer.pushRect(gutterWidth + snapshot.cursorPixelLeft, cy, 2, lineHeight, COLOR_CURSOR);
-      }
-      this.cachedContentRectFirst = contentRectFirst;
-      this.cachedContentRectCount = this.rectBuffer.count - contentRectFirst;
-
-      // 2. Content Glyphs (overscan lines + syntax tokens)
-      const contentGlyphFirst = this.glyphBuffer.count;
       for (let viewLine = packStart; viewLine <= packEnd; viewLine++) {
         const text = snapshot.getViewLineContent(viewLine);
         if (!text) continue;
 
         const tokens = snapshot.getViewLineTokens(viewLine);
+        const tokensLen = tokens ? tokens.length : 0;
         const lineY = (viewLine - 1) * lineHeight;
         let cursorX = gutterWidth;
+        let col = 0;
         let tokenIdx = 0;
 
-        forEachGrapheme(text, (grapheme, startOffset) => {
-          if (grapheme === ' ') {
-            cursorX += spaceWidth;
-            return;
-          }
-          if (grapheme === '\t') {
-            cursorX += spaceWidth * 2;
-            return;
-          }
-
-          let color = COLOR_FG;
-          if (tokens && tokens.length > 0) {
-            while (tokenIdx < tokens.length && tokens[tokenIdx].endIndex <= startOffset) {
-              tokenIdx++;
+        if (isPrintableAsciiOrTab(text)) {
+          const len = text.length;
+          for (let i = 0; i < len; i++) {
+            const code = text.charCodeAt(i);
+            if (code === 32) {
+              cursorX += spaceWidth;
+              col++;
+              continue;
             }
-            if (tokenIdx < tokens.length) {
-              const tok = tokens[tokenIdx];
-              if (startOffset >= tok.startIndex && startOffset < tok.endIndex) {
-                color = TOKEN_COLORS[tok.type] ?? COLOR_FG;
+            if (code === 9) {
+              const spaces = tabSize - (col % tabSize);
+              cursorX += spaceWidth * spaces;
+              col += spaces;
+              continue;
+            }
+            if (cursorX > cullMaxX) {
+              anyLineHorizCulled = true;
+              break;
+            }
+
+            const entry = this.atlas.getAsciiGlyph(code);
+            const adv = entry.advance || charWidth;
+            col++;
+
+            if (cursorX + adv < cullMinX) {
+              anyLineHorizCulled = true;
+              cursorX += adv;
+              continue;
+            }
+
+            let color = COLOR_FG;
+            if (tokensLen > 0) {
+              while (tokenIdx < tokensLen && tokens![tokenIdx].endIndex <= i) {
+                tokenIdx++;
+              }
+              if (tokenIdx < tokensLen) {
+                const tok = tokens![tokenIdx];
+                if (i >= tok.startIndex && i < tok.endIndex) {
+                  color = TOKEN_COLORS[tok.type] ?? COLOR_FG;
+                }
               }
             }
-          }
 
-          const entry = this.atlas.getGlyph(grapheme);
-          if (entry.cssW > 0 && entry.cssH > 0) {
-            this.glyphBuffer.pushGlyph(
-              cursorX + entry.ox,
-              lineY + entry.oy,
-              entry.cssW,
-              entry.cssH,
-              entry.u0,
-              entry.v0,
-              entry.u1,
-              entry.v1,
-              color,
-              entry.colored
-            );
+            if (entry.cssW > 0 && entry.cssH > 0) {
+              this.contentGlyphBuffer.pushGlyph(
+                cursorX + entry.ox,
+                lineY + entry.oy,
+                entry.cssW,
+                entry.cssH,
+                entry.u0,
+                entry.v0,
+                entry.u1,
+                entry.v1,
+                color,
+                entry.colored
+              );
+            }
+            cursorX += adv;
           }
-          cursorX += entry.advance || snapshot.charWidth;
-        });
+        } else {
+          forEachGrapheme(text, (grapheme, startOffset) => {
+            if (grapheme === ' ') {
+              cursorX += spaceWidth;
+              col++;
+              return;
+            }
+            if (grapheme === '\t') {
+              const spaces = tabSize - (col % tabSize);
+              cursorX += spaceWidth * spaces;
+              col += spaces;
+              return;
+            }
+            if (cursorX > cullMaxX) {
+              anyLineHorizCulled = true;
+              return;
+            }
+
+            const entry = this.atlas.getGlyph(grapheme);
+            const adv = entry.advance || charWidth;
+            col++;
+
+            if (cursorX + adv < cullMinX) {
+              anyLineHorizCulled = true;
+              cursorX += adv;
+              return;
+            }
+
+            let color = COLOR_FG;
+            if (tokensLen > 0) {
+              while (tokenIdx < tokensLen && tokens![tokenIdx].endIndex <= startOffset) {
+                tokenIdx++;
+              }
+              if (tokenIdx < tokensLen) {
+                const tok = tokens![tokenIdx];
+                if (startOffset >= tok.startIndex && startOffset < tok.endIndex) {
+                  color = TOKEN_COLORS[tok.type] ?? COLOR_FG;
+                }
+              }
+            }
+
+            if (entry.cssW > 0 && entry.cssH > 0) {
+              this.contentGlyphBuffer.pushGlyph(
+                cursorX + entry.ox,
+                lineY + entry.oy,
+                entry.cssW,
+                entry.cssH,
+                entry.u0,
+                entry.v0,
+                entry.u1,
+                entry.v1,
+                color,
+                entry.colored
+              );
+            }
+            cursorX += adv;
+          });
+        }
       }
-      this.cachedContentGlyphFirst = contentGlyphFirst;
-      this.cachedContentGlyphCount = this.glyphBuffer.count - contentGlyphFirst;
 
-      // 3. Gutter Rects (screen-space background: offsetX = 0, offsetY = 0)
-      const gutterRectFirst = this.rectBuffer.count;
-      this.rectBuffer.pushRect(0, 0, gutterWidth, viewportHeight, COLOR_GUTTER_BG);
-      this.cachedGutterRectFirst = gutterRectFirst;
-      this.cachedGutterRectCount = this.rectBuffer.count - gutterRectFirst;
+      // 2. Gutter Background Rect (only rebuild if dimensions changed)
+      if (this.cachedGutterRectW !== gutterWidth || this.cachedGutterRectH !== viewportHeight) {
+        this.gutterRectBuffer.reset();
+        this.gutterRectBuffer.pushRect(0, 0, gutterWidth, viewportHeight, COLOR_GUTTER_BG);
+        this.cachedGutterRectW = gutterWidth;
+        this.cachedGutterRectH = viewportHeight;
+      }
 
-      // 4. Gutter Glyphs (line numbers for overscan window)
-      const gutterGlyphFirst = this.glyphBuffer.count;
+      // 3. Gutter Glyphs (line numbers for overscan window, zero array allocations)
+      this.gutterGlyphBuffer.reset();
+      this.gutterLinePackMap.clear();
       const rightEdge = gutterWidth - 12;
       for (let viewLine = packStart; viewLine <= packEnd; viewLine++) {
         if (!snapshot.isFirstWrappedSegment(viewLine)) continue;
@@ -321,17 +527,17 @@ export class WebGPUViewRenderer {
         const lineY = (viewLine - 1) * lineHeight;
 
         let totalW = 0;
-        const entries = [];
         for (let i = 0; i < label.length; i++) {
-          const e = this.atlas.getGlyph(label[i]);
-          entries.push(e);
-          totalW += e.advance || snapshot.charWidth;
+          const e = this.atlas.getAsciiGlyph(label.charCodeAt(i));
+          totalW += e.advance || charWidth;
         }
 
+        const glyphStart = this.gutterGlyphBuffer.count;
         let gx = rightEdge - totalW;
-        for (const e of entries) {
+        for (let i = 0; i < label.length; i++) {
+          const e = this.atlas.getAsciiGlyph(label.charCodeAt(i));
           if (e.cssW > 0 && e.cssH > 0) {
-            this.glyphBuffer.pushGlyph(
+            this.gutterGlyphBuffer.pushGlyph(
               gx + e.ox,
               lineY + e.oy,
               e.cssW,
@@ -344,20 +550,51 @@ export class WebGPUViewRenderer {
               false
             );
           }
-          gx += e.advance || snapshot.charWidth;
+          gx += e.advance || charWidth;
+        }
+        const glyphCount = this.gutterGlyphBuffer.count - glyphStart;
+        if (glyphCount > 0) {
+          this.gutterLinePackMap.set(modelLine, glyphStart * 1024 + glyphCount);
         }
       }
-      this.cachedGutterGlyphFirst = gutterGlyphFirst;
-      this.cachedGutterGlyphCount = this.glyphBuffer.count - gutterGlyphFirst;
 
       this.cachedStartLine = packStart;
       this.cachedEndLine = packEnd;
       this.cachedGutterWidth = gutterWidth;
+      this.cachedViewportWidth = viewportWidth;
       this.cachedViewportHeight = viewportHeight;
+      this.cachedLineHeight = lineHeight;
+      this.cachedCharWidth = charWidth;
+      this.cachedSpaceWidth = spaceWidth;
+      this.cachedTabSize = tabSize;
+      this.cachedContentVersion = snapshot.contentVersion;
+      this.cachedActiveModelLine = snapshot.activeModelLine;
+      this.cachedHasHorizCull = anyLineHorizCulled;
+      this.cachedHorizMinScrollLeft =
+        scrollLeft - WebGPUViewRenderer.HORIZ_OVERSCAN_PX + WebGPUViewRenderer.HORIZ_MARGIN_PX;
+      this.cachedHorizMaxScrollRight =
+        scrollLeft + viewportWidth + WebGPUViewRenderer.HORIZ_OVERSCAN_PX - WebGPUViewRenderer.HORIZ_MARGIN_PX;
+    } else if (snapshot.activeModelLine !== this.cachedActiveModelLine) {
+      // Static text cache hit, only active gutter line number color changed
+      this.recolorGutterModelLine(this.cachedActiveModelLine, COLOR_GUTTER_FG);
+      this.recolorGutterModelLine(snapshot.activeModelLine, COLOR_GUTTER_ACTIVE_FG);
+      this.cachedActiveModelLine = snapshot.activeModelLine;
     }
 
-    const atlasBytes = this.backend.syncAtlas(this.atlas);
+    // 4. Dynamic Overlays (active line, selection, cursor)
+    this.syncOverlayRects(snapshot, this.cachedStartLine, this.cachedEndLine);
 
+    const atlasBytes = this.backend.syncAtlas(this.atlas);
+    const stats = this.submitPasses(snapshot);
+
+    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const frameTimeMs = Math.max(0.01, t1 - t0);
+    this.recordFrameTiming(t1, frameTimeMs);
+    this.emitTelemetry(frameTimeMs, stats.drawCalls, stats.uploadedBytes + atlasBytes);
+  }
+
+  private submitPasses(snapshot: WgpuRenderSnapshot): { drawCalls: number; uploadedBytes: number } {
+    const { viewportWidth, viewportHeight, scrollLeft, scrollTop, gutterWidth } = snapshot;
     const contentClip = {
       x: gutterWidth,
       y: 0,
@@ -374,46 +611,46 @@ export class WebGPUViewRenderer {
     const passes: WgpuDrawPass[] = [
       {
         kind: 'rect',
-        buffer: this.rectBuffer,
-        first: this.cachedContentRectFirst,
-        count: this.cachedContentRectCount,
+        buffer: this.overlayRectBuffer,
+        first: 0,
+        count: this.overlayRectBuffer.count,
         offsetX: scrollLeft,
         offsetY: scrollTop,
         clip: contentClip,
       },
       {
         kind: 'glyph',
-        buffer: this.glyphBuffer,
-        first: this.cachedContentGlyphFirst,
-        count: this.cachedContentGlyphCount,
+        buffer: this.contentGlyphBuffer,
+        first: 0,
+        count: this.contentGlyphBuffer.count,
         offsetX: scrollLeft,
         offsetY: scrollTop,
         clip: contentClip,
       },
       {
         kind: 'rect',
-        buffer: this.rectBuffer,
-        first: this.cachedGutterRectFirst,
-        count: this.cachedGutterRectCount,
+        buffer: this.gutterRectBuffer,
+        first: 0,
+        count: this.gutterRectBuffer.count,
         offsetX: 0,
         offsetY: 0,
         clip: gutterClip,
       },
       {
         kind: 'glyph',
-        buffer: this.glyphBuffer,
-        first: this.cachedGutterGlyphFirst,
-        count: this.cachedGutterGlyphCount,
+        buffer: this.gutterGlyphBuffer,
+        first: 0,
+        count: this.gutterGlyphBuffer.count,
         offsetX: 0,
         offsetY: scrollTop,
         clip: gutterClip,
       },
     ];
 
-    const stats = this.backend.render(COLOR_BG, passes);
-    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const frameTimeMs = Math.max(0.01, t1 - t0);
+    return this.backend.render(COLOR_BG, passes);
+  }
 
+  private recordFrameTiming(t1: number, _frameTimeMs: number): void {
     if (this.lastFrameTs > 0) {
       const dt = t1 - this.lastFrameTs;
       if (dt > 0 && dt < 250) {
@@ -425,8 +662,6 @@ export class WebGPUViewRenderer {
       }
     }
     this.lastFrameTs = t1;
-
-    this.emitTelemetry(frameTimeMs, stats.drawCalls, stats.uploadedBytes + atlasBytes);
   }
 
   private emitTelemetry(frameTimeMs: number, drawCalls: number, uploadedBytes: number): void {
@@ -437,8 +672,8 @@ export class WebGPUViewRenderer {
       frameTimeMs: Number(frameTimeMs.toFixed(2)),
       drawCalls,
       uploadedBytes,
-      rectInstances: this.rectBuffer.count,
-      glyphInstances: this.glyphBuffer.count,
+      rectInstances: this.overlayRectBuffer.count + this.gutterRectBuffer.count,
+      glyphInstances: this.contentGlyphBuffer.count + this.gutterGlyphBuffer.count,
       atlasGlyphs: this.atlas.glyphCount,
       atlasOccupancy: Number((this.atlas.occupancy * 100).toFixed(1)),
     });

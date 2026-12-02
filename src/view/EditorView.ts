@@ -113,6 +113,7 @@ export class EditorView implements IEditorTouchHost {
   private inputController: InputController;
   private rendererMode: 'dom' | 'wgpu' = 'dom';
   private wgpuRenderer: WebGPUViewRenderer | null = null;
+  private wgpuContentVersion: number = 1;
 
   private selection: Selection = new Selection(1, 1, 1, 1);
   private isPointerDown: boolean = false;
@@ -419,6 +420,7 @@ export class EditorView implements IEditorTouchHost {
         if (this.rendererMode !== 'wgpu') {
           this.linesCollection.refresh(this.viewLineDataProvider);
         }
+        this.wgpuContentVersion++;
         this.scheduleInvalidBracketsUpdate();
         this.render();
       });
@@ -480,6 +482,7 @@ export class EditorView implements IEditorTouchHost {
       const range = new Range(r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn);
       this.buffer.applyEdit(range, edit.text ?? '');
     }
+    this.wgpuContentVersion++;
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
@@ -586,6 +589,7 @@ export class EditorView implements IEditorTouchHost {
     if (this.rendererMode !== 'wgpu') {
       this.linesCollection.refresh(this.viewLineDataProvider);
     }
+    this.wgpuContentVersion++;
     this.render();
   }
 
@@ -632,7 +636,10 @@ export class EditorView implements IEditorTouchHost {
         const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
         currentProvider.prepareViewport(startModel, endModel);
       }
-      this.linesCollection.refresh(this.viewLineDataProvider);
+      if (this.rendererMode !== 'wgpu') {
+        this.linesCollection.refresh(this.viewLineDataProvider);
+      }
+      this.wgpuContentVersion++;
     }
     this.render();
     this.suggestController.onDidLanguageChange();
@@ -2162,6 +2169,7 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private updateCanvasHeight(): void {
+    this.wgpuContentVersion++;
     const totalViewLines = this.getTotalViewLines();
     const totalHeight = this.viewport.getTotalHeight(totalViewLines);
     this.canvas.style.minHeight = '100%';
@@ -2275,12 +2283,14 @@ export class EditorView implements IEditorTouchHost {
         lineHeight: this.viewport.lineHeight,
         charWidth: this.viewport.charWidth,
         spaceWidth: this.viewport.spaceWidth,
+        tabSize: this.viewport.tabSize,
         fontFamily: this.options.fontFamily ?? 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
         fontSize: this.options.fontSize ?? 14,
         startViewLine: visible.startLineNumber,
         endViewLine: visible.endLineNumber,
         totalViewLines,
         scrollOnly,
+        contentVersion: this.wgpuContentVersion,
         getViewLineContent: (vl) => this.getViewLineContent(vl),
         getViewLineTokens: (vl) => this.viewLineDataProvider.getLineTokens?.(vl),
         getModelLineNumber: (vl) => this.getViewLineLocation(vl).modelLineNumber,

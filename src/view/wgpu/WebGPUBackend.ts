@@ -64,6 +64,10 @@ export class WebGPUBackend {
     buffer: WgpuBuffer;
     rectBindGroup: WgpuBindGroup;
     glyphBindGroup: WgpuBindGroup | null;
+    lastW: number;
+    lastH: number;
+    lastOffX: number;
+    lastOffY: number;
   }> = [];
   private uniformData = new Float32Array(4); // viewportW, viewportH, scrollX, scrollY
 
@@ -249,6 +253,10 @@ export class WebGPUBackend {
     buffer: WgpuBuffer;
     rectBindGroup: WgpuBindGroup;
     glyphBindGroup: WgpuBindGroup | null;
+    lastW: number;
+    lastH: number;
+    lastOffX: number;
+    lastOffY: number;
   } {
     while (this.uniformPool.length <= index) {
       const buffer = this.device.createBuffer({
@@ -269,7 +277,15 @@ export class WebGPUBackend {
             ],
           })
         : null;
-      this.uniformPool.push({ buffer, rectBindGroup, glyphBindGroup });
+      this.uniformPool.push({
+        buffer,
+        rectBindGroup,
+        glyphBindGroup,
+        lastW: -1,
+        lastH: -1,
+        lastOffX: Number.NaN,
+        lastOffY: Number.NaN,
+      });
     }
     return this.uniformPool[index];
   }
@@ -299,17 +315,17 @@ export class WebGPUBackend {
       atlas.dirty = true;
     }
 
-    if (!atlas.dirty) return 0;
+    const dirtyRect = atlas.consumeDirtyRect();
+    if (!dirtyRect) return 0;
 
     if (typeof this.device.queue.copyExternalImageToTexture === 'function') {
       this.device.queue.copyExternalImageToTexture(
-        { source: atlas.canvas, origin: [0, 0] },
-        { texture: this.atlasTexture, origin: [0, 0, 0] },
-        [atlas.size, atlas.size, 1]
+        { source: atlas.canvas, origin: [dirtyRect.x, dirtyRect.y] },
+        { texture: this.atlasTexture, origin: [dirtyRect.x, dirtyRect.y, 0] },
+        [dirtyRect.w, dirtyRect.h, 1]
       );
     }
-    atlas.dirty = false;
-    return atlas.size * atlas.size * 4;
+    return dirtyRect.w * dirtyRect.h * 4;
   }
 
   private uploadInstanceBuffer(inst: InstanceBuffer): { gpuBuffer: WgpuBuffer; uploadedBytes: number } {
@@ -379,12 +395,23 @@ export class WebGPUBackend {
       uploadedBytes += up;
 
       const slot = this.getUniformSlot(i);
-      this.uniformData[0] = this.cssWidth;
-      this.uniformData[1] = this.cssHeight;
-      this.uniformData[2] = p.offsetX;
-      this.uniformData[3] = p.offsetY;
-      this.device.queue.writeBuffer(slot.buffer, 0, this.uniformData);
-      uploadedBytes += 16;
+      if (
+        slot.lastW !== this.cssWidth ||
+        slot.lastH !== this.cssHeight ||
+        slot.lastOffX !== p.offsetX ||
+        slot.lastOffY !== p.offsetY
+      ) {
+        this.uniformData[0] = this.cssWidth;
+        this.uniformData[1] = this.cssHeight;
+        this.uniformData[2] = p.offsetX;
+        this.uniformData[3] = p.offsetY;
+        this.device.queue.writeBuffer(slot.buffer, 0, this.uniformData);
+        slot.lastW = this.cssWidth;
+        slot.lastH = this.cssHeight;
+        slot.lastOffX = p.offsetX;
+        slot.lastOffY = p.offsetY;
+        uploadedBytes += 16;
+      }
 
       if (p.clip) {
         const sx = Math.max(0, Math.floor(p.clip.x * this.dpr));

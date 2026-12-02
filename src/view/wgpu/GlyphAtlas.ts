@@ -112,7 +112,21 @@ const graphemeSegmenter: SegmenterLike | null =
       )
     : null;
 
+export interface AtlasDirtyRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+const ASCII_CHARS: readonly string[] = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+
 const NON_ASCII_OR_CTRL_RE = /[^\x20-\x7e\t]/;
+
+/** Returns true when `text` contains only printable ASCII (0x20..0x7E) or tabs. */
+export function isPrintableAsciiOrTab(text: string): boolean {
+  return !NON_ASCII_OR_CTRL_RE.test(text);
+}
 
 /** Iterate over grapheme clusters in a string with their UTF-16 start/end offsets. */
 export function forEachGrapheme(
@@ -157,12 +171,16 @@ export class GlyphAtlas {
   private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private packer: ShelfPacker;
   private cache = new Map<string, GlyphEntry>();
+  private asciiCache: Array<GlyphEntry | undefined> = new Array(128 * 4);
   private fontAscent = 11;
   private fontDescent = 3;
   private fontBaselineFromLineTop = 15;
 
-  /** Dirty flag: true when new glyphs were rasterized since last GPU upload. */
-  dirty = true;
+  private dirtyMinX = 0;
+  private dirtyMinY = 0;
+  private dirtyMaxX: number;
+  private dirtyMaxY: number;
+
   /** Incremented whenever the atlas is cleared/resized. */
   epoch = 1;
 
@@ -173,6 +191,8 @@ export class GlyphAtlas {
     public fontSize = 14,
     public lineHeight = 21
   ) {
+    this.dirtyMaxX = size;
+    this.dirtyMaxY = size;
     if (typeof OffscreenCanvas !== 'undefined') {
       this.canvas = new OffscreenCanvas(size, size);
     } else {
@@ -191,6 +211,49 @@ export class GlyphAtlas {
     this.ctx = ctx;
     this.packer = new ShelfPacker(size, size, 2);
     this.measureFontBaseline();
+  }
+
+  /** Dirty flag: true when new glyphs were rasterized or atlas cleared since last GPU upload. */
+  get dirty(): boolean {
+    return this.dirtyMaxX > this.dirtyMinX && this.dirtyMaxY > this.dirtyMinY;
+  }
+
+  set dirty(value: boolean) {
+    if (value) {
+      this.dirtyMinX = 0;
+      this.dirtyMinY = 0;
+      this.dirtyMaxX = this.size;
+      this.dirtyMaxY = this.size;
+    } else {
+      this.dirtyMinX = this.size;
+      this.dirtyMinY = this.size;
+      this.dirtyMaxX = 0;
+      this.dirtyMaxY = 0;
+    }
+  }
+
+  /** Consume and reset the minimal dirty atlas rectangle since the last GPU upload. */
+  consumeDirtyRect(): AtlasDirtyRect | null {
+    if (!this.dirty) return null;
+    const x = Math.max(0, Math.floor(this.dirtyMinX));
+    const y = Math.max(0, Math.floor(this.dirtyMinY));
+    const maxX = Math.min(this.size, Math.ceil(this.dirtyMaxX));
+    const maxY = Math.min(this.size, Math.ceil(this.dirtyMaxY));
+    this.dirtyMinX = this.size;
+    this.dirtyMinY = this.size;
+    this.dirtyMaxX = 0;
+    this.dirtyMaxY = 0;
+    const w = maxX - x;
+    const h = maxY - y;
+    if (w <= 0 || h <= 0) return null;
+    return { x, y, w, h };
+  }
+
+  private markDirtyRect(x: number, y: number, w: number, h: number): void {
+    if (x < this.dirtyMinX) this.dirtyMinX = x;
+    if (y < this.dirtyMinY) this.dirtyMinY = y;
+    if (x + w > this.dirtyMaxX) this.dirtyMaxX = x + w;
+    if (y + h > this.dirtyMaxY) this.dirtyMaxY = y + h;
   }
 
   private measureFontBaseline(): void {
@@ -235,12 +298,37 @@ export class GlyphAtlas {
     this.ctx.clearRect(0, 0, this.size, this.size);
     this.packer.reset();
     this.cache.clear();
+    this.asciiCache.fill(undefined);
     this.dirty = true;
     this.epoch++;
   }
 
+  /** Fast O(1) array-indexed lookup for printable ASCII code points (no string/Map overhead). */
+  getAsciiGlyph(charCode: number, bold = false, italic = false): GlyphEntry {
+    if (charCode <= 32 || charCode >= 127) {
+      return EMPTY_GLYPH;
+    }
+    const styleKey = (bold ? 1 : 0) | (italic ? 2 : 0);
+    const idx = (styleKey << 7) | charCode;
+    const cached = this.asciiCache[idx];
+    if (cached !== undefined) return cached;
+
+    const ch = ASCII_CHARS[charCode];
+    const entry = this.rasterize(ch, bold, italic);
+    this.asciiCache[idx] = entry;
+    this.cache.set(`${styleKey}:${ch}`, entry);
+    return entry;
+  }
+
   getGlyph(text: string, bold = false, italic = false): GlyphEntry {
-    if (!text || text === ' ' || text === '\t' || text === '\r' || text === '\n') {
+    if (!text) return EMPTY_GLYPH;
+    if (text.length === 1) {
+      const code = text.charCodeAt(0);
+      if (code < 128) {
+        return this.getAsciiGlyph(code, bold, italic);
+      }
+    }
+    if (text === '\r' || text === '\n') {
       return EMPTY_GLYPH;
     }
 
@@ -301,7 +389,7 @@ export class GlyphAtlas {
     this.ctx.fillText(text, drawX, drawY);
     this.ctx.restore();
 
-    this.dirty = true;
+    this.markDirtyRect(slot.x, slot.y, texW, texH);
 
     const inv = 1 / this.size;
     return {

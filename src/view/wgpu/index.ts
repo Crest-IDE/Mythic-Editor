@@ -1,6 +1,6 @@
 export { InstanceBuffer } from './InstanceBuffer';
-export { GlyphAtlas, ShelfPacker, EMPTY_GLYPH, forEachGrapheme } from './GlyphAtlas';
-export type { GlyphEntry } from './GlyphAtlas';
+export { GlyphAtlas, ShelfPacker, EMPTY_GLYPH, forEachGrapheme, isPrintableAsciiOrTab } from './GlyphAtlas';
+export type { GlyphEntry, AtlasDirtyRect } from './GlyphAtlas';
 export { WebGPUBackend } from './WebGPUBackend';
 export type { WgpuDrawPass, WgpuFrameStats, ScissorClip } from './WebGPUBackend';
 export { WebGPUViewRenderer } from './WebGPUViewRenderer';
