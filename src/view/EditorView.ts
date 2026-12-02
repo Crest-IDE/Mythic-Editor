@@ -1710,7 +1710,7 @@ export class EditorView implements IEditorTouchHost {
     const viewLineLen = viewLineContent.length;
 
     // Attempt browser DOM caret hit-testing for sub-pixel accuracy on emojis / variable-width chars
-    if (typeof document !== 'undefined') {
+    if (this.rendererMode !== 'wgpu' && typeof document !== 'undefined') {
       const lineEl = this.linesCollection.getLineElement(viewLine);
       if (lineEl) {
         if (typeof (document as any).caretPositionFromPoint === 'function') {
@@ -1804,9 +1804,11 @@ export class EditorView implements IEditorTouchHost {
 
   getPixelOffsetForViewPosition(viewPos: Position): number {
     const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
-    const measuredLeft = this.linesCollection.getHorizontalOffset(viewPos.lineNumber, viewPos.column);
-    if (measuredLeft !== null && (measuredLeft > 0 || viewPos.column === 1)) {
-      return measuredLeft;
+    if (this.rendererMode !== 'wgpu') {
+      const measuredLeft = this.linesCollection.getHorizontalOffset(viewPos.lineNumber, viewPos.column);
+      if (measuredLeft !== null && (measuredLeft > 0 || viewPos.column === 1)) {
+        return measuredLeft;
+      }
     }
     return this.viewport.getColumnLeft(viewPos.column, viewLineContent);
   }
@@ -1840,6 +1842,10 @@ export class EditorView implements IEditorTouchHost {
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
+
+    if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+      this.render();
+    }
   }
 
   typeText(text: string): void {
@@ -2380,12 +2386,18 @@ export class EditorView implements IEditorTouchHost {
     this.inputController.textArea.addEventListener('focus', () => {
       this.isFocused = true;
       this.updateLineHighlightState();
+      if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+        this.render();
+      }
     });
 
     this.inputController.textArea.addEventListener('blur', () => {
       this.isFocused = false;
       this.updateLineHighlightState();
       this.suggestController.onDidBlur();
+      if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+        this.render();
+      }
     });
   }
 
