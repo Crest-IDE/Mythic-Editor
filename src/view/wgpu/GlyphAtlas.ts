@@ -112,12 +112,21 @@ const graphemeSegmenter: SegmenterLike | null =
       )
     : null;
 
+const NON_ASCII_OR_CTRL_RE = /[^\x20-\x7e\t]/;
+
 /** Iterate over grapheme clusters in a string with their UTF-16 start/end offsets. */
 export function forEachGrapheme(
   text: string,
   cb: (grapheme: string, startOffset: number, endOffset: number) => void
 ): void {
   if (!text) return;
+  // Fast-path: pure printable ASCII + tab requires no Intl.Segmenter allocations
+  if (!NON_ASCII_OR_CTRL_RE.test(text)) {
+    for (let i = 0; i < text.length; i++) {
+      cb(text[i], i, i + 1);
+    }
+    return;
+  }
   if (graphemeSegmenter) {
     let prevStart = -1;
     let prevSeg = '';

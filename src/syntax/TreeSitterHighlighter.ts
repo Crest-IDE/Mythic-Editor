@@ -135,6 +135,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static readonly PREFIX_PARSE_MAX_BYTES = 24 * 1024;
   private static readonly TIME_SLICE_MICROS = 10_000;
   private static readonly MAX_ASYNC_PASSES = 1500;
+  private static readonly LARGE_EDIT_DEBOUNCE_MS = 150;
 
   private currentLanguage: string;
   private loadedParserLanguage: string | null = null;
@@ -145,6 +146,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private tokenizedLines: Set<number> = new Set();
   private parseGeneration = 0;
   private asyncParseTimer: ReturnType<typeof setTimeout> | null = null;
+  private editDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private asyncParseInProgress = false;
   private isPartialTree = false;
   private asyncIdleResolvers: Array<() => void> = [];
@@ -410,6 +412,10 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
   private cancelAsyncParse(): void {
     this.parseGeneration++;
+    if (this.editDebounceTimer !== null) {
+      clearTimeout(this.editDebounceTimer);
+      this.editDebounceTimer = null;
+    }
     if (this.asyncParseTimer !== null) {
       clearTimeout(this.asyncParseTimer);
       this.asyncParseTimer = null;
@@ -559,7 +565,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     this.tokenizedLines.clear();
   }
 
-  private scheduleAsyncFullParse(buffer: ITextBuffer, generation: number): void {
+  private scheduleAsyncFullParse(buffer: ITextBuffer, generation: number, reuseTree?: Parser.Tree): void {
     if (!this.parser) return;
     this.asyncParseInProgress = true;
     this.parser.reset();
@@ -579,7 +585,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       let timedOut = false;
 
       try {
-        parsedTree = this.parser.parse(inputFn) ?? null;
+        parsedTree = this.parser.parse(inputFn, passes === 1 ? reuseTree : undefined) ?? null;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('Parsing failed') && passes < TreeSitterHighlighter.MAX_ASYNC_PASSES) {
@@ -662,6 +668,38 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       const inputFn = this.createBufferInput(buffer);
       const editList = edits ? (Array.isArray(edits) ? edits : [edits]) : null;
       const isLargeDoc = docLen > TreeSitterHighlighter.ASYNC_PARSE_THRESHOLD_BYTES;
+
+      if (editList && editList.length > 0 && isLargeDoc) {
+        // Non-blocking large-file edit path: apply O(1) tree.edit + token-line shift immediately,
+        // then debounce time-sliced re-parse so rapid typing / held Backspace never freezes UI.
+        this.cancelAsyncParse();
+        if (this.tree) {
+          for (let i = 0; i < editList.length; i++) {
+            this.tree.edit(editList[i]);
+          }
+          if (editList.length === 1) {
+            this.applyCacheEditAndInvalidate(editList[0], []);
+          } else {
+            this.lineTokensMap.clear();
+            this.tokenizedLines.clear();
+          }
+        } else {
+          this.lineTokensMap.clear();
+          this.tokenizedLines.clear();
+        }
+
+        const gen = this.parseGeneration;
+        this.asyncParseInProgress = true;
+        this.editDebounceTimer = setTimeout(() => {
+          this.editDebounceTimer = null;
+          if (gen !== this.parseGeneration || this.buffer !== buffer || !this.parser) {
+            return;
+          }
+          const reuse = this.tree && !this.isPartialTree ? this.tree : undefined;
+          this.scheduleAsyncFullParse(buffer, gen, reuse);
+        }, TreeSitterHighlighter.LARGE_EDIT_DEBOUNCE_MS);
+        return;
+      }
 
       if (editList && editList.length > 0 && (this.isPartialTree || this.asyncParseInProgress)) {
         this.cancelAsyncParse();
@@ -812,8 +850,15 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       return;
     }
 
-    const winStart = Math.max(1, missingStart - overscan);
-    const winEnd = Math.min(lineCount, missingEnd + overscan);
+    // Expand into overscan only as far as un-tokenized neighbors exist (avoids re-querying 64 cached lines on 1-line edit)
+    let winStart = missingStart;
+    while (winStart > 1 && missingStart - winStart < overscan && !this.tokenizedLines.has(winStart - 1)) {
+      winStart--;
+    }
+    let winEnd = missingEnd;
+    while (winEnd < lineCount && winEnd - missingEnd < overscan && !this.tokenizedLines.has(winEnd + 1)) {
+      winEnd++;
+    }
     this.tokenizeRange(winStart, winEnd);
   }
 

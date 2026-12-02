@@ -416,7 +416,9 @@ export class EditorView implements IEditorTouchHost {
           const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
           provider.prepareViewport(startModel, endModel);
         }
-        this.linesCollection.refresh(this.viewLineDataProvider);
+        if (this.rendererMode !== 'wgpu') {
+          this.linesCollection.refresh(this.viewLineDataProvider);
+        }
         this.scheduleInvalidBracketsUpdate();
         this.render();
       });
@@ -581,7 +583,9 @@ export class EditorView implements IEditorTouchHost {
       const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
       provider.prepareViewport(startModel, endModel);
     }
-    this.linesCollection.refresh(this.viewLineDataProvider);
+    if (this.rendererMode !== 'wgpu') {
+      this.linesCollection.refresh(this.viewLineDataProvider);
+    }
     this.render();
   }
 
@@ -867,10 +871,15 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private static readonly SYNC_BRACKET_SCAN_MAX_LINES = 500;
+  private static readonly MAX_INVALID_BRACKET_SCAN_LINES = 10_000;
 
   private updateInvalidBrackets(): void {
-    const provider = this.linesCollection.getTokensProvider();
     const lineCount = this.buffer.getLineCount();
+    if (lineCount > EditorView.MAX_INVALID_BRACKET_SCAN_LINES) {
+      this.linesCollection.setInvalidBrackets([]);
+      return;
+    }
+    const provider = this.linesCollection.getTokensProvider();
     if (provider && typeof provider.prepareViewport === 'function' && lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
       provider.prepareViewport(1, lineCount);
     }
@@ -879,7 +888,16 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private scheduleInvalidBracketsUpdate(): void {
-    if (this.buffer.getLineCount() <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
+    const lineCount = this.buffer.getLineCount();
+    if (lineCount > EditorView.MAX_INVALID_BRACKET_SCAN_LINES) {
+      if (this.invalidBracketsTimer !== null) {
+        clearTimeout(this.invalidBracketsTimer);
+        this.invalidBracketsTimer = null;
+      }
+      this.linesCollection.setInvalidBrackets([]);
+      return;
+    }
+    if (lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES) {
       if (this.invalidBracketsTimer !== null) {
         clearTimeout(this.invalidBracketsTimer);
         this.invalidBracketsTimer = null;
@@ -891,12 +909,15 @@ export class EditorView implements IEditorTouchHost {
     if (this.invalidBracketsTimer !== null) {
       clearTimeout(this.invalidBracketsTimer);
     }
+    const delay = lineCount > 2000 ? 200 : 60;
     this.invalidBracketsTimer = setTimeout(() => {
       this.invalidBracketsTimer = null;
       this.updateInvalidBrackets();
-      this.linesCollection.refresh(this.viewLineDataProvider);
+      if (this.rendererMode !== 'wgpu') {
+        this.linesCollection.refresh(this.viewLineDataProvider);
+      }
       this.render();
-    }, 60);
+    }, delay);
   }
 
   private updateFoldingRanges(): void {
@@ -928,11 +949,12 @@ export class EditorView implements IEditorTouchHost {
     if (this.foldingTimer !== null) {
       clearTimeout(this.foldingTimer);
     }
+    const delay = lineCount > 5000 ? 250 : 60;
     this.foldingTimer = setTimeout(() => {
       this.foldingTimer = null;
       this.updateFoldingRanges();
       this.render();
-    }, 60);
+    }, delay);
   }
 
   private applyFoldsToPrefixSum(): void {
@@ -1082,18 +1104,20 @@ export class EditorView implements IEditorTouchHost {
         provider.prepareViewport(startModel, endModel);
       }
       if (!hadFolds && !this.foldingModel.hasCollapsedFolds() && wrapInfo.singleLineUnchangedWrapCount) {
-        const viewStart = this.wordWrap === 'off'
-          ? editInfo.startModelLine
-          : this.prefixSumComputer.getViewLineNumber(editInfo.startModelLine, 0);
-        const viewLineCount = this.wordWrap === 'off'
-          ? 1
-          : (this.projections[editInfo.startModelLine - 1]?.getViewLineCount() ?? 1);
-        this.linesCollection.refresh(
-          this.viewLineDataProvider,
-          undefined,
-          viewStart,
-          viewStart + viewLineCount - 1
-        );
+        if (this.rendererMode !== 'wgpu') {
+          const viewStart = this.wordWrap === 'off'
+            ? editInfo.startModelLine
+            : this.prefixSumComputer.getViewLineNumber(editInfo.startModelLine, 0);
+          const viewLineCount = this.wordWrap === 'off'
+            ? 1
+            : (this.projections[editInfo.startModelLine - 1]?.getViewLineCount() ?? 1);
+          this.linesCollection.refresh(
+            this.viewLineDataProvider,
+            undefined,
+            viewStart,
+            viewStart + viewLineCount - 1
+          );
+        }
         return;
       }
     } else {
@@ -1110,7 +1134,9 @@ export class EditorView implements IEditorTouchHost {
       }
     }
 
-    this.linesCollection.refresh(this.viewLineDataProvider);
+    if (this.rendererMode !== 'wgpu') {
+      this.linesCollection.refresh(this.viewLineDataProvider);
+    }
   }
 
   // --- Monaco Word Wrap & Coordinate Translation Subsystem ---

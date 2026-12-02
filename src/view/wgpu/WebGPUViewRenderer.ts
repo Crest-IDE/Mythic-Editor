@@ -103,6 +103,7 @@ export class WebGPUViewRenderer {
 
   // Overscan window cache for zero-upload pure scrolling
   private static readonly OVERSCAN_LINES = 40;
+  private static readonly OVERSCAN_EDIT_LINES = 4;
   private cachedStartLine = -1;
   private cachedEndLine = -1;
   private cachedGutterWidth = -1;
@@ -221,8 +222,11 @@ export class WebGPUViewRenderer {
       this.rectBuffer.reset();
       this.glyphBuffer.reset();
 
-      const packStart = Math.max(1, startViewLine - WebGPUViewRenderer.OVERSCAN_LINES);
-      const packEnd = Math.min(Math.max(1, totalViewLines), endViewLine + WebGPUViewRenderer.OVERSCAN_LINES);
+      const overscan = snapshot.scrollOnly
+        ? WebGPUViewRenderer.OVERSCAN_LINES
+        : WebGPUViewRenderer.OVERSCAN_EDIT_LINES;
+      const packStart = Math.max(1, startViewLine - overscan);
+      const packEnd = Math.min(Math.max(1, totalViewLines), endViewLine + overscan);
 
       // 1. Content Rects (active line, selection, cursor)
       const contentRectFirst = this.rectBuffer.count;
@@ -412,9 +416,12 @@ export class WebGPUViewRenderer {
 
     if (this.lastFrameTs > 0) {
       const dt = t1 - this.lastFrameTs;
-      if (dt > 0 && dt < 1000) {
+      if (dt > 0 && dt < 250) {
         const instFps = 1000 / dt;
         this.smoothedFps = this.smoothedFps === 0 ? instFps : this.smoothedFps * 0.85 + instFps * 0.15;
+      } else if (dt >= 400) {
+        // Ignore cursor-blink idle intervals
+        this.smoothedFps = 0;
       }
     }
     this.lastFrameTs = t1;
