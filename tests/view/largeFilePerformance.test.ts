@@ -9,6 +9,12 @@ class MockClassList {
   add(...tokens: string[]) { tokens.forEach(t => this.classes.add(t)); }
   remove(...tokens: string[]) { tokens.forEach(t => this.classes.delete(t)); }
   contains(token: string) { return this.classes.has(token); }
+  toggle(token: string, force?: boolean) {
+    if (force === true) { this.classes.add(token); return true; }
+    if (force === false) { this.classes.delete(token); return false; }
+    if (this.classes.has(token)) { this.classes.delete(token); return false; }
+    this.classes.add(token); return true;
+  }
 }
 
 class MockNode {
@@ -241,5 +247,27 @@ describe('Large File Initial Load & Progressive Optimization', () => {
     view.typeText('XYZ');
     expect(buf.getLineContent(1)).toContain('XYZ');
     hl.dispose();
+  });
+
+  it('virtualizes selectionOverlay on selectAll() in 100K-line files without creating 100K DOM nodes', () => {
+    const lines: string[] = [];
+    for (let i = 1; i <= 100000; i++) {
+      lines.push(`const row_${i} = ${i};`);
+    }
+    const buf = new PieceTreeTextBuffer(lines.join('\n'), '\n');
+    const view = new EditorView(new MockElement() as any, buf, { languageId: 'typescript' });
+
+    const t0 = performance.now();
+    view.selectAll();
+    const dt = performance.now() - t0;
+
+    const selNodes = (view as any).selectionOverlay.container.childNodes.length;
+    expect(selNodes).toBeGreaterThan(0);
+    expect(selNodes).toBeLessThan(120);
+    expect(dt).toBeLessThan(500);
+
+    // Clearing selection also completes immediately
+    view.setPosition(new Position(1, 1));
+    expect((view as any).selectionOverlay.container.childNodes.length).toBe(0);
   });
 });

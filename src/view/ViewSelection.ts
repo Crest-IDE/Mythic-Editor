@@ -30,18 +30,28 @@ export class ViewSelection {
   update(
     selection: Selection,
     buffer: ITextBuffer | IViewLineInfoProvider,
-    offsetProvider?: (lineNumber: number, column: number) => number | null
+    offsetProvider?: (lineNumber: number, column: number) => number | null,
+    visibleStartLine?: number,
+    visibleEndLine?: number
   ): void {
-    this.clear();
-
     if (selection.isEmpty()) {
+      this.clear();
       return;
     }
 
     const startLine = selection.startLineNumber;
     const endLine = selection.endLineNumber;
+    const fromLine = visibleStartLine !== undefined ? Math.max(startLine, visibleStartLine) : startLine;
+    const toLine = visibleEndLine !== undefined ? Math.min(endLine, visibleEndLine) : endLine;
 
-    for (let line = startLine; line <= endLine; line++) {
+    if (fromLine > toLine) {
+      this.clear();
+      return;
+    }
+
+    let usedCount = 0;
+
+    for (let line = fromLine; line <= toLine; line++) {
       const lineContent = buffer.getLineContent(line);
       const lineLen = typeof (buffer as any).getLineLength === 'function'
         ? (buffer as any).getLineLength(line)
@@ -77,24 +87,34 @@ export class ViewSelection {
       }
 
       if (width > 0) {
-        const rectEl = document.createElement('div');
-        rectEl.className = 'mythic-selection-rect';
+        let rectEl = this.selectionElements[usedCount];
+        if (!rectEl) {
+          rectEl = document.createElement('div');
+          rectEl.className = 'mythic-selection-rect';
+          this.container.appendChild(rectEl);
+          this.selectionElements.push(rectEl);
+        }
         rectEl.style.height = `${this.viewport.lineHeight}px`;
         rectEl.style.transform = `translate3d(${left}px, ${this.viewport.getLineTop(line)}px, 0)`;
         rectEl.style.width = `${width}px`;
+        usedCount++;
+      }
+    }
 
-        this.container.appendChild(rectEl);
-        this.selectionElements.push(rectEl);
+    while (this.selectionElements.length > usedCount) {
+      const el = this.selectionElements.pop()!;
+      if (el.parentNode === this.container) {
+        this.container.removeChild(el);
       }
     }
   }
 
   clear(): void {
-    for (const el of this.selectionElements) {
+    while (this.selectionElements.length > 0) {
+      const el = this.selectionElements.pop()!;
       if (el.parentNode === this.container) {
         this.container.removeChild(el);
       }
     }
-    this.selectionElements = [];
   }
 }

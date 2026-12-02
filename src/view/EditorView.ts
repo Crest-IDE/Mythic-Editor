@@ -1866,27 +1866,33 @@ export class EditorView implements IEditorTouchHost {
     const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
     const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
 
-    this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
 
+    if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+      this.updateBracketMatch();
+      this.touchSelectionController?.scheduleUiUpdate();
+      this.render();
+      return;
+    }
+
+    this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
+
+    const totalViewLines = this.getTotalViewLines();
+    const visible = this.viewport.getVisibleLines(totalViewLines);
     const viewSelection = this.convertModelRangeToViewRange(newSelection);
     this.selectionOverlay.update(
       viewSelection,
       this.viewLineDataProvider,
-      (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+      (line, col) => this.linesCollection.getHorizontalOffset(line, col),
+      visible.startLineNumber,
+      visible.endLineNumber
     );
 
-    const totalViewLines = this.getTotalViewLines();
-    const visible = this.viewport.getVisibleLines(totalViewLines);
     const highlightRange = this.updateLineHighlightOverlay(pos, viewPos);
     this.updateGutter(visible.startLineNumber, visible.endLineNumber, highlightRange, pos.lineNumber);
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
-
-    if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
-      this.render();
-    }
   }
 
   typeText(text: string): void {
@@ -2316,6 +2322,16 @@ export class EditorView implements IEditorTouchHost {
     this.viewDecorations.render(startModelLine, endModelLine, this.buffer);
 
     if (scrollOnly && !wrapsChanged) {
+      if (!this.selection.isEmpty()) {
+        const viewSelection = this.convertModelRangeToViewRange(this.selection);
+        this.selectionOverlay.update(
+          viewSelection,
+          this.viewLineDataProvider,
+          (line, col) => this.linesCollection.getHorizontalOffset(line, col),
+          visible.startLineNumber,
+          visible.endLineNumber
+        );
+      }
       return;
     }
 
@@ -2326,7 +2342,9 @@ export class EditorView implements IEditorTouchHost {
     this.selectionOverlay.update(
       viewSelection,
       this.viewLineDataProvider,
-      (line, col) => this.linesCollection.getHorizontalOffset(line, col)
+      (line, col) => this.linesCollection.getHorizontalOffset(line, col),
+      visible.startLineNumber,
+      visible.endLineNumber
     );
 
     this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
