@@ -872,6 +872,7 @@ export class EditorView implements IEditorTouchHost {
 
   private static readonly SYNC_BRACKET_SCAN_MAX_LINES = 500;
   private static readonly MAX_INVALID_BRACKET_SCAN_LINES = 10_000;
+  private static readonly MAX_AUTO_FOLDING_SCAN_LINES = 20_000;
 
   private updateInvalidBrackets(): void {
     const lineCount = this.buffer.getLineCount();
@@ -936,6 +937,13 @@ export class EditorView implements IEditorTouchHost {
   private scheduleFoldingUpdate(): void {
     if (!this.foldingEnabled) return;
     const lineCount = this.buffer.getLineCount();
+    if (lineCount > EditorView.MAX_AUTO_FOLDING_SCAN_LINES && !this.foldingModel.hasCollapsedFolds()) {
+      if (this.foldingTimer !== null) {
+        clearTimeout(this.foldingTimer);
+        this.foldingTimer = null;
+      }
+      return;
+    }
     // Always update synchronously for small files or when folds are active so line offsets stay exact
     if (lineCount <= EditorView.SYNC_BRACKET_SCAN_MAX_LINES || this.foldingModel.hasCollapsedFolds()) {
       if (this.foldingTimer !== null) {
@@ -949,7 +957,7 @@ export class EditorView implements IEditorTouchHost {
     if (this.foldingTimer !== null) {
       clearTimeout(this.foldingTimer);
     }
-    const delay = lineCount > 5000 ? 250 : 60;
+    const delay = lineCount > 5000 ? 450 : 60;
     this.foldingTimer = setTimeout(() => {
       this.foldingTimer = null;
       this.updateFoldingRanges();

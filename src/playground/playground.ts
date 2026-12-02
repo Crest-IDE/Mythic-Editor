@@ -120,6 +120,7 @@ class PlaygroundApp {
   private logBox: HTMLElement;
   private mountEl: HTMLElement;
   private preferredRenderer: 'dom' | 'wgpu' = WebGPUBackend.isSupported() ? 'wgpu' : 'dom';
+  private statsAbortController: AbortController | null = null;
 
   constructor() {
     this.mountEl = document.getElementById('editor-mount')!;
@@ -174,8 +175,10 @@ class PlaygroundApp {
     };
 
     updateStats();
-    window.addEventListener('mouseup', updateStats);
-    window.addEventListener('keyup', updateStats);
+    this.statsAbortController?.abort();
+    this.statsAbortController = new AbortController();
+    window.addEventListener('mouseup', updateStats, { signal: this.statsAbortController.signal });
+    window.addEventListener('keyup', updateStats, { signal: this.statsAbortController.signal });
   }
 
   private async loadTreeSitter(buffer: PieceTreeTextBuffer, language: string = 'typescript'): Promise<void> {

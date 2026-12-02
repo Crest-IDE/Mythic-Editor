@@ -133,9 +133,10 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static readonly ASYNC_PARSE_THRESHOLD_BYTES = 128 * 1024;
   private static readonly PREFIX_PARSE_LINES = 200;
   private static readonly PREFIX_PARSE_MAX_BYTES = 24 * 1024;
-  private static readonly TIME_SLICE_MICROS = 10_000;
-  private static readonly MAX_ASYNC_PASSES = 1500;
-  private static readonly LARGE_EDIT_DEBOUNCE_MS = 150;
+  private static readonly TIME_SLICE_MICROS = 4_000;
+  private static readonly ASYNC_YIELD_MS = 16;
+  private static readonly MAX_ASYNC_PASSES = 3000;
+  private static readonly LARGE_EDIT_DEBOUNCE_MS = 450;
 
   private currentLanguage: string;
   private loadedParserLanguage: string | null = null;
@@ -601,7 +602,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       }
 
       if (timedOut) {
-        this.asyncParseTimer = setTimeout(step, 0);
+        this.asyncParseTimer = setTimeout(step, TreeSitterHighlighter.ASYNC_YIELD_MS);
         return;
       }
 
@@ -894,6 +895,11 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     for (let line = startLine; line <= endLine; line++) {
       this.tokenizedLines.add(line);
       this.lineTokensMap.delete(line);
+    }
+
+    // Partial preview trees only cover the first PREFIX_PARSE_LINES lines
+    if (this.isPartialTree && startLine > TreeSitterHighlighter.PREFIX_PARSE_LINES) {
+      return;
     }
 
     const query = TreeSitterHighlighter.loadedQueries.get(this.currentLanguage);
