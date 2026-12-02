@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { TreeSitterHighlighter } from '@mythic/syntax/TreeSitterHighlighter';
 import { PieceTreeTextBuffer } from '@mythic/core/buffer/PieceTreeTextBuffer';
+import { Position } from '@mythic/core/model/Position';
 import { EditorView } from '@mythic/view/EditorView';
 
 class MockClassList {
@@ -214,6 +215,31 @@ describe('Large File Initial Load & Progressive Optimization', () => {
 
     const tokens = view.getViewLineTokens(1);
     expect(tokens && tokens.some(t => t.type === 'keyword')).toBe(true);
+    hl.dispose();
+  });
+
+  it('survives rapid consecutive Backspace + typing in >128KB files when tree.edit shrinks nodes to zero length', async () => {
+    await TreeSitterHighlighter.loadLanguage('typescript');
+    const doc = makeLargeJsDoc(3000); // > 128KB large-doc debounce path
+    const buf = new PieceTreeTextBuffer(doc, '\n');
+    const hl = new TreeSitterHighlighter('typescript');
+    await hl.ready();
+
+    const view = new EditorView(new MockElement() as any, buf, {
+      languageId: 'typescript',
+      tokensProvider: hl,
+    });
+
+    const initialLine1 = buf.getLineContent(1);
+    // Position inside string/argument so 20 backspaces shrink multiple AST nodes to zero length
+    view.setPosition(new Position(1, 35));
+    for (let i = 0; i < 20; i++) {
+      view.handleDeleteBackward();
+    }
+    expect(buf.getLineContent(1).length).toBe(initialLine1.length - 20);
+
+    view.typeText('XYZ');
+    expect(buf.getLineContent(1)).toContain('XYZ');
     hl.dispose();
   });
 });

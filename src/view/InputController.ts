@@ -69,6 +69,7 @@ export class InputController {
   }
 
   blur(): void {
+    this.isComposing = false;
     this.textArea.readOnly = true;
     this.textArea.setAttribute('inputmode', 'none');
     try {
@@ -227,6 +228,11 @@ export class InputController {
       if (text) {
         this.events.onType(text);
       }
+    });
+
+    // Clear stale composition state if browser blurs textarea externally
+    this.textArea.addEventListener('blur', () => {
+      this.isComposing = false;
     });
   }
 }

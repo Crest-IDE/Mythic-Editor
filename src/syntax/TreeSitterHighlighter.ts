@@ -479,16 +479,18 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
    * without allocating a full-document string via buffer.getText().
    */
   private createBufferInput(buffer: ITextBuffer): Parser.Input {
-    const docLen = buffer.getLength();
     return (startIndex: number, _startPoint?: Parser.Point, endIndex?: number): string | null => {
+      const docLen = buffer.getLength();
       if (startIndex < 0 || startIndex >= docLen) {
-        return null;
+        // web-tree-sitter's getText() passes an explicit endIndex for predicate checks (#match?/#eq?)
+        // and accesses `.length` unconditionally on the return value; parser chunk reads omit endIndex.
+        return endIndex !== undefined ? '' : null;
       }
-      let targetEnd = endIndex !== undefined
+      const targetEnd = endIndex !== undefined
         ? Math.min(docLen, endIndex)
         : Math.min(docLen, startIndex + TreeSitterHighlighter.PARSE_CHUNK_SIZE);
       if (targetEnd <= startIndex) {
-        return null;
+        return endIndex !== undefined ? '' : null;
       }
       const startPos = buffer.getPositionAt(startIndex);
       let endPos = buffer.getPositionAt(targetEnd);
@@ -920,7 +922,12 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   ): void {
     const startPoint: Parser.Point = { row: startLine - 1, column: 0 };
     const endPoint: Parser.Point = { row: endLine, column: 0 };
-    const captures = query.captures(root, startPoint, endPoint);
+    let captures: Parser.QueryCapture[];
+    try {
+      captures = query.captures(root, startPoint, endPoint);
+    } catch {
+      return;
+    }
     const minRow = startLine - 1;
     const maxRow = endLine - 1;
 
