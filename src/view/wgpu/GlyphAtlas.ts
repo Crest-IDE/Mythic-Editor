@@ -148,6 +148,9 @@ export class GlyphAtlas {
   private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private packer: ShelfPacker;
   private cache = new Map<string, GlyphEntry>();
+  private fontAscent = 11;
+  private fontDescent = 3;
+  private fontBaselineFromLineTop = 15;
 
   /** Dirty flag: true when new glyphs were rasterized since last GPU upload. */
   dirty = true;
@@ -178,6 +181,19 @@ export class GlyphAtlas {
     }
     this.ctx = ctx;
     this.packer = new ShelfPacker(size, size, 2);
+    this.measureFontBaseline();
+  }
+
+  private measureFontBaseline(): void {
+    const fontStr = `${this.fontSize}px ${this.fontFamily}`;
+    this.ctx.font = fontStr;
+    this.ctx.textBaseline = 'alphabetic';
+    const ref = this.ctx.measureText('Mg');
+    this.fontAscent = ref.fontBoundingBoxAscent || ref.actualBoundingBoxAscent || this.fontSize * 0.8;
+    this.fontDescent = ref.fontBoundingBoxDescent || ref.actualBoundingBoxDescent || this.fontSize * 0.25;
+    // Shared baseline position from line top, snapped to device pixels for crispness
+    const rawBaseline = (this.lineHeight + this.fontAscent - this.fontDescent) * 0.5;
+    this.fontBaselineFromLineTop = Math.round(rawBaseline * this.dpr) / this.dpr;
   }
 
   get glyphCount(): number {
@@ -201,6 +217,7 @@ export class GlyphAtlas {
     this.fontFamily = fontFamily;
     this.fontSize = fontSize;
     this.lineHeight = lineHeight;
+    this.measureFontBaseline();
     this.clear();
     return true;
   }
@@ -241,12 +258,12 @@ export class GlyphAtlas {
     // Compute tight bounding box in CSS pixels with 2px safety margin
     const left = Math.max(0, metrics.actualBoundingBoxLeft ?? 0);
     const right = Math.max(advance, metrics.actualBoundingBoxRight ?? advance);
-    const ascent = metrics.actualBoundingBoxAscent ?? this.fontSize * 0.8;
-    const descent = metrics.actualBoundingBoxDescent ?? this.fontSize * 0.25;
+    const ascent = Math.max(this.fontAscent, metrics.actualBoundingBoxAscent ?? this.fontAscent);
+    const descent = Math.max(this.fontDescent, metrics.actualBoundingBoxDescent ?? this.fontDescent);
 
     const padCss = 2;
     const cssW = Math.ceil(left + right + padCss * 2);
-    const cssH = Math.ceil(Math.max(this.lineHeight, ascent + descent) + padCss * 2);
+    const cssH = Math.ceil(ascent + descent + padCss * 2);
 
     const texW = Math.max(1, Math.ceil(cssW * dpr));
     const texH = Math.max(1, Math.ceil(cssH * dpr));
@@ -259,13 +276,16 @@ export class GlyphAtlas {
       if (!slot) return EMPTY_GLYPH;
     }
 
-    // Center baseline inside the slot vertically
-    const baselineOffsetCss = Math.round((cssH + ascent - descent) * 0.5);
+    // Place every glyph on the shared font baseline so glyphs never bounce vertically
+    const baselineInSlotCss = Math.round((padCss + ascent) * dpr) / dpr;
     const drawX = slot.x / dpr + left + padCss;
-    const drawY = slot.y / dpr + baselineOffsetCss;
+    const drawY = slot.y / dpr + baselineInSlotCss;
 
     this.ctx.save();
     this.ctx.scale(dpr, dpr);
+    this.ctx.beginPath();
+    this.ctx.rect(slot.x / dpr, slot.y / dpr, texW / dpr, texH / dpr);
+    this.ctx.clip();
     this.ctx.font = fontStr;
     this.ctx.textBaseline = 'alphabetic';
     this.ctx.fillStyle = '#ffffff';
@@ -283,7 +303,7 @@ export class GlyphAtlas {
       cssW: texW / dpr,
       cssH: texH / dpr,
       ox: -(left + padCss),
-      oy: Math.round((this.lineHeight - cssH) * 0.5),
+      oy: this.fontBaselineFromLineTop - baselineInSlotCss,
       advance,
       colored,
     };
