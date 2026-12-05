@@ -113,33 +113,6 @@ All subsystems follow one set of rules:
 | Selection| Directional range with anchor and active cursor (LTR or RTL)      |
 | Surrogates | String offsets never land between a high and low surrogate      |
 
----
-
-## Project Structure
-
-```
-src/
-├── core/
-│   ├── model/                 # Position, Range, Selection, OffsetTransformer
-│   └── buffer/                # ITextBuffer, PieceTreeTextBuffer
-│       └── pieceTree/         # rbTree, lineStarts, pieceTreeBase
-├── syntax/
-│   ├── index.ts               # Syntax subsystem exports
-│   └── TreeSitterHighlighter.ts # WebAssembly Tree-sitter highlighter
-├── view/
-│   ├── FontMetrics.ts         # Monospace sub-pixel measurement
-│   ├── Viewport.ts            # Scroll offsets and visible-line math
-│   ├── RenderedLinesCollection.ts  # DOM line recycling & token spans
-│   ├── ViewGutter.ts          # Line-number column
-│   ├── ViewCursor.ts          # Blinking caret
-│   ├── ViewSelection.ts       # Selection highlight rectangles
-│   ├── InputController.ts     # Textarea / IME bridge
-│   └── EditorView.ts          # View orchestrator
-├── playground/                # Interactive browser demo
-└── index.ts                   # Public exports
-tests/                         # Vitest unit tests
-```
-
 More detail on design decisions and invariants is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
@@ -162,10 +135,6 @@ The suite covers the piece-tree buffer (insert, delete, ranges), Unicode and sur
 
 ---
 
-## Attribution
-
-The piece table, red-black tree, font measurement, line recycling, cursor, selection, and input bridge implementations are adapted from the MIT-licensed [Monaco Editor](https://github.com/microsoft/monaco-editor) / [VS Code](https://github.com/microsoft/vscode) source. Component-by-component attribution is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
 ## License
 
-MIT © Crest-Editor. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE).
