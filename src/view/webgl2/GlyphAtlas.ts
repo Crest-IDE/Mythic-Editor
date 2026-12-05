@@ -1,5 +1,5 @@
 /**
- * Dynamic Shelf-Packed Glyph Atlas for WebGPU.
+ * Dynamic Shelf-Packed Glyph Atlas for WebGL2.
  * Rasterizes grapheme clusters (ASCII, Unicode, Devanagari, Emoji) at devicePixelRatio
  * into a 2D texture atlas with dirty-upload tracking.
  */

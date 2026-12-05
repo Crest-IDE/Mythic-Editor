@@ -45,7 +45,7 @@ import type { IDisposable } from '../core/suggest/CancellationToken';
 import type { ICompletionProvider, ISuggestOptions } from '../core/suggest/CompletionTypes';
 import { SuggestController, type ITransactionalEditItem } from './SuggestController';
 import { getWordBoundsAtPosition } from '../core/suggest/BuiltInProviders';
-import { WebGPUBackend, WebGPUViewRenderer, type WgpuTelemetry } from './wgpu';
+import { WebGL2Backend, WebGL2ViewRenderer, type WebGL2Telemetry } from './webgl2';
 import './editor.css';
 
 export interface IEditorEdit {
@@ -83,8 +83,8 @@ export interface IEditorOptions {
   folding?: boolean;
   lineNumbers?: LineNumbersMode;
   suggest?: ISuggestOptions;
-  renderer?: 'dom' | 'wgpu';
-  onWgpuTelemetry?: (telemetry: WgpuTelemetry) => void;
+  renderer?: 'dom' | 'webgl2';
+  onWebGL2Telemetry?: (telemetry: WebGL2Telemetry) => void;
   onDidChangeContent?: (buffer: ITextBuffer) => void;
   onSave?: (content: string) => void;
 }
@@ -111,9 +111,9 @@ export class EditorView implements IEditorTouchHost {
   private indentGuides: ViewIndentGuides;
   private viewDecorations: ViewDecorations;
   private inputController: InputController;
-  private rendererMode: 'dom' | 'wgpu' = 'dom';
-  private wgpuRenderer: WebGPUViewRenderer | null = null;
-  private wgpuContentVersion: number = 1;
+  private rendererMode: 'dom' | 'webgl2' = 'dom';
+  private webgl2Renderer: WebGL2ViewRenderer | null = null;
+  private webgl2ContentVersion: number = 1;
 
   private selection: Selection = new Selection(1, 1, 1, 1);
   private isPointerDown: boolean = false;
@@ -306,41 +306,45 @@ export class EditorView implements IEditorTouchHost {
     this.updateCanvasHeight();
     this.lineHighlight?.updateWidth(Math.max(this.maxLineWidth, this.viewport.width));
     this.render();
-    if (options.renderer === 'wgpu' || (options.renderer === undefined && WebGPUBackend.isSupported())) {
-      void this.setRenderer('wgpu');
+    if (options.renderer === 'webgl2' || (options.renderer === undefined && WebGL2Backend.isSupported())) {
+      void this.setRenderer('webgl2');
     }
   }
 
-  getRendererMode(): 'dom' | 'wgpu' {
+  getRendererMode(): 'dom' | 'webgl2' {
     return this.rendererMode;
   }
 
-  async setRenderer(mode: 'dom' | 'wgpu'): Promise<boolean> {
+  async setRenderer(mode: 'dom' | 'webgl2'): Promise<boolean> {
     if (mode === 'dom') {
       this.rendererMode = 'dom';
-      if (this.wgpuRenderer) {
-        this.wgpuRenderer.canvas.style.display = 'none';
+      if (this.webgl2Renderer) {
+        this.webgl2Renderer.canvas.style.display = 'none';
       }
       this.setDomVisualLayersVisible(true);
       this.render();
       return true;
     }
 
-    if (!this.wgpuRenderer) {
-      this.wgpuRenderer = new WebGPUViewRenderer(this.options.onWgpuTelemetry);
-      this.rootElement.appendChild(this.wgpuRenderer.canvas);
+    if (!this.webgl2Renderer) {
+      this.webgl2Renderer = new WebGL2ViewRenderer(this.options.onWebGL2Telemetry, () => {
+        if (this.rendererMode === 'webgl2') {
+          void this.setRenderer('dom');
+        }
+      });
+      this.rootElement.appendChild(this.webgl2Renderer.canvas);
     }
-    this.wgpuRenderer.canvas.style.display = 'block';
+    this.webgl2Renderer.canvas.style.display = 'block';
 
-    const ok = await this.wgpuRenderer.init();
+    const ok = await this.webgl2Renderer.init();
     if (!ok) {
-      this.wgpuRenderer.canvas.style.display = 'none';
+      this.webgl2Renderer.canvas.style.display = 'none';
       this.rendererMode = 'dom';
       this.setDomVisualLayersVisible(true);
       return false;
     }
 
-    this.rendererMode = 'wgpu';
+    this.rendererMode = 'webgl2';
     this.setDomVisualLayersVisible(false);
     this.render();
     return true;
@@ -354,11 +358,11 @@ export class EditorView implements IEditorTouchHost {
     this.selectionOverlay.container.style.visibility = val;
     this.lineHighlight.element.style.visibility = val;
     this.indentGuides.container.style.visibility = val;
-    // Keep the invisible textarea focusable in wgpu mode so mobile keyboards (Gboard/IME) open!
+    // Keep the invisible textarea focusable in WebGL2 mode so mobile keyboards (Gboard/IME) open!
     this.inputController.textArea.style.visibility = 'visible';
   }
 
-  private computeWgpuSelectionRects(
+  private computeWebGL2SelectionRects(
     viewSelection: Range,
     startViewLine: number,
     endViewLine: number
@@ -417,10 +421,10 @@ export class EditorView implements IEditorTouchHost {
           const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
           provider.prepareViewport(startModel, endModel);
         }
-        if (this.rendererMode !== 'wgpu') {
+        if (this.rendererMode !== 'webgl2') {
           this.linesCollection.refresh(this.viewLineDataProvider);
         }
-        this.wgpuContentVersion++;
+        this.webgl2ContentVersion++;
         this.scheduleInvalidBracketsUpdate();
         this.render();
       });
@@ -482,7 +486,7 @@ export class EditorView implements IEditorTouchHost {
       const range = new Range(r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn);
       this.buffer.applyEdit(range, edit.text ?? '');
     }
-    this.wgpuContentVersion++;
+    this.webgl2ContentVersion++;
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
@@ -586,10 +590,10 @@ export class EditorView implements IEditorTouchHost {
       const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
       provider.prepareViewport(startModel, endModel);
     }
-    if (this.rendererMode !== 'wgpu') {
+    if (this.rendererMode !== 'webgl2') {
       this.linesCollection.refresh(this.viewLineDataProvider);
     }
-    this.wgpuContentVersion++;
+    this.webgl2ContentVersion++;
     this.render();
   }
 
@@ -636,10 +640,10 @@ export class EditorView implements IEditorTouchHost {
         const endModel = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
         currentProvider.prepareViewport(startModel, endModel);
       }
-      if (this.rendererMode !== 'wgpu') {
+      if (this.rendererMode !== 'webgl2') {
         this.linesCollection.refresh(this.viewLineDataProvider);
       }
-      this.wgpuContentVersion++;
+      this.webgl2ContentVersion++;
     }
     this.render();
     this.suggestController.onDidLanguageChange();
@@ -921,7 +925,7 @@ export class EditorView implements IEditorTouchHost {
     this.invalidBracketsTimer = setTimeout(() => {
       this.invalidBracketsTimer = null;
       this.updateInvalidBrackets();
-      if (this.rendererMode !== 'wgpu') {
+      if (this.rendererMode !== 'webgl2') {
         this.linesCollection.refresh(this.viewLineDataProvider);
       }
       this.render();
@@ -1119,7 +1123,7 @@ export class EditorView implements IEditorTouchHost {
         provider.prepareViewport(startModel, endModel);
       }
       if (!hadFolds && !this.foldingModel.hasCollapsedFolds() && wrapInfo.singleLineUnchangedWrapCount) {
-        if (this.rendererMode !== 'wgpu') {
+        if (this.rendererMode !== 'webgl2') {
           const viewStart = this.wordWrap === 'off'
             ? editInfo.startModelLine
             : this.prefixSumComputer.getViewLineNumber(editInfo.startModelLine, 0);
@@ -1149,7 +1153,7 @@ export class EditorView implements IEditorTouchHost {
       }
     }
 
-    if (this.rendererMode !== 'wgpu') {
+    if (this.rendererMode !== 'webgl2') {
       this.linesCollection.refresh(this.viewLineDataProvider);
     }
   }
@@ -1751,7 +1755,7 @@ export class EditorView implements IEditorTouchHost {
     const viewLineLen = viewLineContent.length;
 
     // Attempt browser DOM caret hit-testing for sub-pixel accuracy on emojis / variable-width chars
-    if (this.rendererMode !== 'wgpu' && typeof document !== 'undefined') {
+    if (this.rendererMode !== 'webgl2' && typeof document !== 'undefined') {
       const lineEl = this.linesCollection.getLineElement(viewLine);
       if (lineEl) {
         if (typeof (document as any).caretPositionFromPoint === 'function') {
@@ -1845,7 +1849,7 @@ export class EditorView implements IEditorTouchHost {
 
   getPixelOffsetForViewPosition(viewPos: Position): number {
     const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
-    if (this.rendererMode !== 'wgpu') {
+    if (this.rendererMode !== 'webgl2') {
       const measuredLeft = this.linesCollection.getHorizontalOffset(viewPos.lineNumber, viewPos.column);
       if (measuredLeft !== null && (measuredLeft > 0 || viewPos.column === 1)) {
         return measuredLeft;
@@ -1868,7 +1872,7 @@ export class EditorView implements IEditorTouchHost {
 
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
 
-    if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+    if (this.rendererMode === 'webgl2' && this.webgl2Renderer?.isReady) {
       this.updateBracketMatch();
       this.touchSelectionController?.scheduleUiUpdate();
       this.render();
@@ -2175,7 +2179,7 @@ export class EditorView implements IEditorTouchHost {
   }
 
   private updateCanvasHeight(): void {
-    this.wgpuContentVersion++;
+    this.webgl2ContentVersion++;
     const totalViewLines = this.getTotalViewLines();
     const totalHeight = this.viewport.getTotalHeight(totalViewLines);
     this.canvas.style.minHeight = '100%';
@@ -2258,8 +2262,8 @@ export class EditorView implements IEditorTouchHost {
       }
     }
 
-    const isWgpuActive = this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady;
-    if (!isWgpuActive) {
+    const isWebGL2Active = this.rendererMode === 'webgl2' && this.webgl2Renderer?.isReady;
+    if (!isWebGL2Active) {
       this.linesCollection.update(visible.startLineNumber, visible.endLineNumber, this.viewLineDataProvider);
     }
 
@@ -2267,20 +2271,20 @@ export class EditorView implements IEditorTouchHost {
     const viewPos = this.convertModelPositionToViewPosition(pos);
     const highlightRange = this.getActiveLineHighlightRange(pos, viewPos);
 
-    if (isWgpuActive && this.wgpuRenderer) {
+    if (isWebGL2Active && this.webgl2Renderer) {
       if (!scrollOnly) {
-        this.wgpuRenderer.resetCursorBlink();
+        this.webgl2Renderer.resetCursorBlink();
       }
       const viewLineContent = this.getViewLineContent(viewPos.lineNumber);
       const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
       const viewSelection = this.convertModelRangeToViewRange(this.selection);
-      const selectionRects = this.computeWgpuSelectionRects(
+      const selectionRects = this.computeWebGL2SelectionRects(
         viewSelection,
         visible.startLineNumber,
         visible.endLineNumber
       );
 
-      this.wgpuRenderer.render({
+      this.webgl2Renderer.render({
         viewportWidth: this.viewport.width || this.rootElement.clientWidth || 800,
         viewportHeight: this.viewport.height || this.rootElement.clientHeight || 600,
         scrollLeft: this.viewport.scrollLeft,
@@ -2296,7 +2300,7 @@ export class EditorView implements IEditorTouchHost {
         endViewLine: visible.endLineNumber,
         totalViewLines,
         scrollOnly,
-        contentVersion: this.wgpuContentVersion,
+        contentVersion: this.webgl2ContentVersion,
         getViewLineContent: (vl) => this.getViewLineContent(vl),
         getViewLineTokens: (vl) => this.viewLineDataProvider.getLineTokens?.(vl),
         getModelLineNumber: (vl) => this.getViewLineLocation(vl).modelLineNumber,
@@ -2448,7 +2452,7 @@ export class EditorView implements IEditorTouchHost {
     this.inputController.textArea.addEventListener('focus', () => {
       this.isFocused = true;
       this.updateLineHighlightState();
-      if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+      if (this.rendererMode === 'webgl2' && this.webgl2Renderer?.isReady) {
         this.render();
       }
     });
@@ -2457,7 +2461,7 @@ export class EditorView implements IEditorTouchHost {
       this.isFocused = false;
       this.updateLineHighlightState();
       this.suggestController.onDidBlur();
-      if (this.rendererMode === 'wgpu' && this.wgpuRenderer?.isReady) {
+      if (this.rendererMode === 'webgl2' && this.webgl2Renderer?.isReady) {
         this.render();
       }
     });

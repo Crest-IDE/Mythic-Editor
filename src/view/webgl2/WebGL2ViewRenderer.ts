@@ -1,16 +1,16 @@
 /**
- * High-level WebGPU View Renderer for Mythic Editor.
+ * High-level WebGL2 View Renderer for Mythic Editor.
  * Translates visible viewport lines, Tree-sitter tokens, gutter numbers,
- * selection highlights, and cursor into instanced WebGPU draw passes.
+ * selection highlights, and cursor into instanced WebGL2 draw passes.
  */
 
 import { ILineToken } from '../RenderedLinesCollection';
 import { forEachGrapheme, GlyphAtlas, isPrintableAsciiOrTab } from './GlyphAtlas';
 import { InstanceBuffer } from './InstanceBuffer';
-import { WebGPUBackend, WgpuDrawPass } from './WebGPUBackend';
-import { packColor } from './wgpuTypes';
+import { WebGL2Backend } from './WebGL2Backend';
+import { type WebGL2DrawPass, packColor } from './webgl2Types';
 
-export interface WgpuTelemetry {
+export interface WebGL2Telemetry {
   status: 'uninitialized' | 'initializing' | 'ready' | 'unsupported' | 'lost';
   error?: string;
   fps: number;
@@ -23,7 +23,7 @@ export interface WgpuTelemetry {
   atlasOccupancy: number;
 }
 
-export interface WgpuRenderSnapshot {
+export interface WebGL2RenderSnapshot {
   viewportWidth: number;
   viewportHeight: number;
   scrollLeft: number;
@@ -87,9 +87,9 @@ const COLOR_GUTTER_BG = packColor('#282c34');
 const COLOR_GUTTER_FG = packColor('#495162');
 const COLOR_GUTTER_ACTIVE_FG = packColor('#abb2bf');
 
-export class WebGPUViewRenderer {
+export class WebGL2ViewRenderer {
   readonly canvas: HTMLCanvasElement;
-  private backend = new WebGPUBackend();
+  private backend = new WebGL2Backend();
   private atlas: GlyphAtlas;
 
   // Split buffers: dynamic overlays (cursor/selection/active line) are isolated from static text & gutter
@@ -98,15 +98,16 @@ export class WebGPUViewRenderer {
   private gutterRectBuffer = new InstanceBuffer(5, 8);
   private gutterGlyphBuffer = new InstanceBuffer(10, 512);
 
-  private status: WgpuTelemetry['status'] = 'uninitialized';
+  private status: WebGL2Telemetry['status'] = 'uninitialized';
   private errorMessage: string | undefined;
-  private onTelemetry?: (t: WgpuTelemetry) => void;
+  private onTelemetry?: (t: WebGL2Telemetry) => void;
+  private onContextLost?: (reason: string) => void;
 
   private lastFrameTs = 0;
   private smoothedFps = 0;
   private cursorBlinkOn = true;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
-  private lastSnapshot: WgpuRenderSnapshot | null = null;
+  private lastSnapshot: WebGL2RenderSnapshot | null = null;
 
   // Overscan window cache for zero-upload scrolling & caret navigation
   private static readonly OVERSCAN_LINES = 40;
@@ -150,10 +151,11 @@ export class WebGPUViewRenderer {
   private cachedOverlayContentW = 0;
   private cachedOverlaySelSnap: Array<{ top: number; left: number; width: number; height: number }> = [];
 
-  constructor(onTelemetry?: (t: WgpuTelemetry) => void) {
+  constructor(onTelemetry?: (t: WebGL2Telemetry) => void, onContextLost?: (reason: string) => void) {
     this.onTelemetry = onTelemetry;
+    this.onContextLost = onContextLost;
     this.canvas = document.createElement('canvas');
-    this.canvas.className = 'mythic-wgpu-canvas';
+    this.canvas.className = 'mythic-webgl2-canvas';
     this.canvas.style.position = 'absolute';
     this.canvas.style.inset = '0';
     this.canvas.style.width = '100%';
@@ -168,6 +170,7 @@ export class WebGPUViewRenderer {
       this.status = 'lost';
       this.errorMessage = reason;
       this.emitTelemetry(0, 0, 0);
+      this.onContextLost?.(reason);
     };
   }
 
@@ -175,7 +178,7 @@ export class WebGPUViewRenderer {
     return this.status === 'ready';
   }
 
-  get currentStatus(): WgpuTelemetry['status'] {
+  get currentStatus(): WebGL2Telemetry['status'] {
     return this.status;
   }
 
@@ -216,7 +219,7 @@ export class WebGPUViewRenderer {
     this.cursorBlinkOn = true;
   }
 
-  private renderOverlayOnly(snapshot: WgpuRenderSnapshot): void {
+  private renderOverlayOnly(snapshot: WebGL2RenderSnapshot): void {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.syncOverlayRects(snapshot, this.cachedStartLine, this.cachedEndLine);
     const stats = this.submitPasses(snapshot);
@@ -243,7 +246,7 @@ export class WebGPUViewRenderer {
     return true;
   }
 
-  private syncOverlayRects(snapshot: WgpuRenderSnapshot, packStart: number, packEnd: number): void {
+  private syncOverlayRects(snapshot: WebGL2RenderSnapshot, packStart: number, packEnd: number): void {
     const { viewportWidth, scrollLeft, gutterWidth, lineHeight, selectionRects } = snapshot;
     const minNeededContentW = Math.max(viewportWidth - gutterWidth, scrollLeft + viewportWidth + 4096, 16384);
     const activeInWindow = snapshot.activeViewLine >= packStart && snapshot.activeViewLine <= packEnd;
@@ -309,7 +312,7 @@ export class WebGPUViewRenderer {
     this.gutterGlyphBuffer.markDirtyFrom(first);
   }
 
-  render(snapshot: WgpuRenderSnapshot): void {
+  render(snapshot: WebGL2RenderSnapshot): void {
     this.lastSnapshot = snapshot;
     if (this.status !== 'ready') {
       return;
@@ -366,14 +369,14 @@ export class WebGPUViewRenderer {
         snapshot.contentVersion !== undefined
           ? snapshot.contentVersion !== this.cachedContentVersion
           : !snapshot.scrollOnly;
-      const overscan = isEdit ? WebGPUViewRenderer.OVERSCAN_EDIT_LINES : WebGPUViewRenderer.OVERSCAN_LINES;
+      const overscan = isEdit ? WebGL2ViewRenderer.OVERSCAN_EDIT_LINES : WebGL2ViewRenderer.OVERSCAN_LINES;
       const packStart = Math.max(1, startViewLine - overscan);
       const packEnd = Math.min(Math.max(1, totalViewLines), endViewLine + overscan);
 
       // 1. Content Glyphs (overscan lines + syntax tokens + horizontal viewport culling)
       this.contentGlyphBuffer.reset();
-      const cullMinX = gutterWidth + scrollLeft - WebGPUViewRenderer.HORIZ_OVERSCAN_PX;
-      const cullMaxX = gutterWidth + scrollLeft + viewportWidth + WebGPUViewRenderer.HORIZ_OVERSCAN_PX;
+      const cullMinX = gutterWidth + scrollLeft - WebGL2ViewRenderer.HORIZ_OVERSCAN_PX;
+      const cullMaxX = gutterWidth + scrollLeft + viewportWidth + WebGL2ViewRenderer.HORIZ_OVERSCAN_PX;
       let anyLineHorizCulled = false;
 
       for (let viewLine = packStart; viewLine <= packEnd; viewLine++) {
@@ -571,9 +574,9 @@ export class WebGPUViewRenderer {
       this.cachedActiveModelLine = snapshot.activeModelLine;
       this.cachedHasHorizCull = anyLineHorizCulled;
       this.cachedHorizMinScrollLeft =
-        scrollLeft - WebGPUViewRenderer.HORIZ_OVERSCAN_PX + WebGPUViewRenderer.HORIZ_MARGIN_PX;
+        scrollLeft - WebGL2ViewRenderer.HORIZ_OVERSCAN_PX + WebGL2ViewRenderer.HORIZ_MARGIN_PX;
       this.cachedHorizMaxScrollRight =
-        scrollLeft + viewportWidth + WebGPUViewRenderer.HORIZ_OVERSCAN_PX - WebGPUViewRenderer.HORIZ_MARGIN_PX;
+        scrollLeft + viewportWidth + WebGL2ViewRenderer.HORIZ_OVERSCAN_PX - WebGL2ViewRenderer.HORIZ_MARGIN_PX;
     } else if (snapshot.activeModelLine !== this.cachedActiveModelLine) {
       // Static text cache hit, only active gutter line number color changed
       this.recolorGutterModelLine(this.cachedActiveModelLine, COLOR_GUTTER_FG);
@@ -593,7 +596,7 @@ export class WebGPUViewRenderer {
     this.emitTelemetry(frameTimeMs, stats.drawCalls, stats.uploadedBytes + atlasBytes);
   }
 
-  private submitPasses(snapshot: WgpuRenderSnapshot): { drawCalls: number; uploadedBytes: number } {
+  private submitPasses(snapshot: WebGL2RenderSnapshot): { drawCalls: number; uploadedBytes: number } {
     const { viewportWidth, viewportHeight, scrollLeft, scrollTop, gutterWidth } = snapshot;
     const contentClip = {
       x: gutterWidth,
@@ -608,7 +611,7 @@ export class WebGPUViewRenderer {
       h: viewportHeight,
     };
 
-    const passes: WgpuDrawPass[] = [
+    const passes: WebGL2DrawPass[] = [
       {
         kind: 'rect',
         buffer: this.overlayRectBuffer,

@@ -1,5 +1,5 @@
 /**
- * Growable typed storage for per-instance WebGPU vertex attributes.
+ * Growable typed storage for per-instance WebGL2 vertex attributes.
  * Each instance occupies `stride` 32-bit words; `f32` and `u32` alias the same ArrayBuffer.
  */
 export class InstanceBuffer {

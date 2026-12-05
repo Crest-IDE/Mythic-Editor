@@ -5,7 +5,7 @@
 import { PieceTreeTextBuffer } from '../core/buffer/PieceTreeTextBuffer';
 import { Position } from '../core/model/Position';
 import { EditorView } from '../view/EditorView';
-import { WebGPUBackend, type WgpuTelemetry } from '../view/wgpu';
+import { WebGL2Backend, type WebGL2Telemetry } from '../view/webgl2';
 import { TreeSitterHighlighter } from '../syntax/TreeSitterHighlighter';
 
 const SAMPLES: Record<string, string> = {
@@ -119,7 +119,7 @@ class PlaygroundApp {
   private highlighter: TreeSitterHighlighter | null = null;
   private logBox: HTMLElement;
   private mountEl: HTMLElement;
-  private preferredRenderer: 'dom' | 'wgpu' = WebGPUBackend.isSupported() ? 'wgpu' : 'dom';
+  private preferredRenderer: 'dom' | 'webgl2' = WebGL2Backend.isSupported() ? 'webgl2' : 'dom';
   private statsAbortController: AbortController | null = null;
 
   constructor() {
@@ -129,8 +129,8 @@ class PlaygroundApp {
     this.initEditor(SAMPLES.basic, 'typescript');
     this.bindEvents();
     const rendererBtn = document.getElementById('btn-renderer') as HTMLButtonElement | null;
-    if (rendererBtn && this.preferredRenderer === 'wgpu') {
-      rendererBtn.textContent = '🚀 Renderer: WebGPU';
+    if (rendererBtn && this.preferredRenderer === 'webgl2') {
+      rendererBtn.textContent = '🚀 Renderer: WebGL2';
     }
     this.log('Interactive Editor View mounted successfully.');
   }
@@ -141,7 +141,7 @@ class PlaygroundApp {
     this.editorView = new EditorView(this.mountEl, buffer, {
       languageId: language,
       renderer: this.preferredRenderer,
-      onWgpuTelemetry: (t) => this.updateWgpuHud(t),
+      onWebGL2Telemetry: (t) => this.updateWebGL2Hud(t),
     });
 
     if (this.highlighter) {
@@ -199,18 +199,18 @@ class PlaygroundApp {
     }
   }
 
-  private updateWgpuHud(t: WgpuTelemetry): void {
-    const statusEl = document.getElementById('wgpu-status');
-    const fpsEl = document.getElementById('wgpu-fps');
-    const drawsEl = document.getElementById('wgpu-draws');
-    const atlasEl = document.getElementById('wgpu-atlas');
+  private updateWebGL2Hud(t: WebGL2Telemetry): void {
+    const statusEl = document.getElementById('webgl2-status');
+    const fpsEl = document.getElementById('webgl2-fps');
+    const drawsEl = document.getElementById('webgl2-draws');
+    const atlasEl = document.getElementById('webgl2-atlas');
 
     if (statusEl) {
       if (this.preferredRenderer === 'dom') {
         statusEl.textContent = 'DOM Mode';
         statusEl.style.color = '#94a3b8';
       } else if (t.status === 'ready') {
-        statusEl.textContent = 'WebGPU Active';
+        statusEl.textContent = 'WebGL2 Active';
         statusEl.style.color = '#34d399';
       } else if (t.status === 'unsupported') {
         statusEl.textContent = 'Unsupported';
@@ -235,24 +235,24 @@ class PlaygroundApp {
   private bindEvents(): void {
     const rendererBtn = document.getElementById('btn-renderer') as HTMLButtonElement | null;
     rendererBtn?.addEventListener('click', async () => {
-      const nextMode = this.preferredRenderer === 'dom' ? 'wgpu' : 'dom';
-      if (nextMode === 'wgpu') {
-        rendererBtn.textContent = '⏳ Init WebGPU...';
-        const ok = await this.editorView.setRenderer('wgpu');
+      const nextMode = this.preferredRenderer === 'dom' ? 'webgl2' : 'dom';
+      if (nextMode === 'webgl2') {
+        rendererBtn.textContent = '⏳ Init WebGL2...';
+        const ok = await this.editorView.setRenderer('webgl2');
         if (ok) {
-          this.preferredRenderer = 'wgpu';
-          rendererBtn.textContent = '🚀 Renderer: WebGPU';
-          this.log('Switched to WebGPU (wgpu) renderer!');
+          this.preferredRenderer = 'webgl2';
+          rendererBtn.textContent = '🚀 Renderer: WebGL2';
+          this.log('Switched to WebGL2 renderer!');
         } else {
           this.preferredRenderer = 'dom';
           rendererBtn.textContent = '⚡ Renderer: DOM';
-          this.log('WebGPU unavailable in this browser — stayed on DOM renderer.');
+          this.log('WebGL2 unavailable in this browser — stayed on DOM renderer.');
         }
       } else {
         await this.editorView.setRenderer('dom');
         this.preferredRenderer = 'dom';
         rendererBtn.textContent = '⚡ Renderer: DOM';
-        this.updateWgpuHud({
+        this.updateWebGL2Hud({
           status: 'uninitialized',
           fps: 0,
           frameTimeMs: 0,
@@ -271,7 +271,7 @@ class PlaygroundApp {
       const t0 = performance.now();
       const lines: string[] = [];
       for (let i = 1; i <= 100000; i++) {
-        lines.push(`const item_${i} = computeHash(${i}, "mythic-wgpu-${i % 97}"); // line ${i}`);
+        lines.push(`const item_${i} = computeHash(${i}, "mythic-webgl2-${i % 97}"); // line ${i}`);
       }
       const bigText = lines.join('\n');
       await this.initEditor(bigText, 'typescript');
