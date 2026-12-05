@@ -8,6 +8,8 @@
     "build": "vite build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "vitest bench --run",
+    "bench:json": "vitest bench --run --outputJson bench-results.json",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

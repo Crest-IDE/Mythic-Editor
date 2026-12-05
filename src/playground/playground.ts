@@ -6,6 +6,7 @@ import { PieceTreeTextBuffer } from '../core/buffer/PieceTreeTextBuffer';
 import { Position } from '../core/model/Position';
 import { EditorView } from '../view/EditorView';
 import { TreeSitterHighlighter } from '../syntax/TreeSitterHighlighter';
+import { runPlaygroundPerfBench } from './perfRunner';
 
 const SAMPLES: Record<string, string> = {
   basic: `// Welcome to Mythic Editor View Engine!
@@ -208,6 +209,26 @@ class PlaygroundApp {
     document.getElementById('btn-redo')?.addEventListener('click', () => {
       if (this.editorView.redo()) {
         this.log('Redo executed');
+      }
+    });
+
+    // In-browser Perf Benchmark
+    const perfBtn = document.getElementById('btn-perf') as HTMLButtonElement | null;
+    perfBtn?.addEventListener('click', async () => {
+      if (perfBtn.disabled) return;
+      perfBtn.disabled = true;
+      perfBtn.textContent = 'Running...';
+      this.log('Starting 5,000-line browser perf benchmark...');
+      try {
+        const r = await runPlaygroundPerfBench(this.editorView, this.mountEl, this.highlighter);
+        const syntaxStr = r.syntaxIdleMs !== null ? `, syntaxIdle=${r.syntaxIdleMs}ms` : '';
+        this.log(`Perf Load (${r.lines} lines): ${r.loadMs}ms${syntaxStr}`);
+        this.log(`Perf Typing (key->frame): p50=${r.typingP50Ms}ms, p95=${r.typingP95Ms}ms, max=${r.typingMaxMs}ms`);
+        this.log(`Perf Scroll (30 frames): p50=${r.scrollFrameP50Ms}ms, p95=${r.scrollFrameP95Ms}ms, max=${r.scrollFrameMaxMs}ms, jank(>16.7ms)=${r.jankFrames}, longTasks=${r.longTasks}`);
+        this.updateMetrics();
+      } finally {
+        perfBtn.disabled = false;
+        perfBtn.textContent = '⚡ Perf Bench';
       }
     });
 
