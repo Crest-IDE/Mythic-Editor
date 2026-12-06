@@ -29,7 +29,7 @@ import {
 import { SnippetSession } from '../core/suggest/SnippetSession';
 import { SuggestMemory } from '../core/suggest/SuggestMemory';
 import { SuggestModel, SuggestState } from '../core/suggest/SuggestModel';
-import { ViewSuggestWidget } from './ViewSuggestWidget';
+import { ISuggestFontInfo, ViewSuggestWidget } from './ViewSuggestWidget';
 
 export interface ITransactionalEditItem {
   range: Range;
@@ -46,6 +46,7 @@ export interface IEditorSuggestHost {
   getTokensProvider?(): ITokenContextProvider | null | undefined;
   getScrolledVisiblePosition(pos: Position): { top: number; left: number; height: number } | null;
   getViewportBounds(): { width: number; height: number };
+  getFontInfo?(): ISuggestFontInfo;
   getIndentationSettings(): { tabSize: number; insertSpaces: boolean };
   setSelection(selection: Selection): void;
   applyTransactionalEdit(
@@ -94,7 +95,9 @@ export class SuggestController implements IDisposable {
     this.widget = rootElement
       ? new ViewSuggestWidget(rootElement, {
           getScrolledVisiblePosition: pos => this._host.getScrolledVisiblePosition(pos),
-          getViewportBounds: () => this._host.getViewportBounds()
+          getViewportBounds: () => this._host.getViewportBounds(),
+          getFontInfo: this._host.getFontInfo ? () => this._host.getFontInfo!() : undefined,
+          getSuggestOptions: () => this._host.getOptions()
         })
       : null;
 
@@ -122,6 +125,7 @@ export class SuggestController implements IDisposable {
     this.memory.setMode(opts.suggestMemory ?? 'first');
     this._syncBuiltInProviders();
     this.model.refreshProviders();
+    this.widget?.refreshOptions();
   }
 
   onWillType(text: string): void {

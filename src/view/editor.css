@@ -449,47 +449,95 @@
   background-color: var(--mythic-deco-line-bg, rgba(255, 200, 50, 0.14));
 }
 
-/* Native Suggest / Completion Popup Widget */
+/* VS Code-faithful Suggest / Completion Widget & Details Overlay */
 .mythic-suggest-widget {
+  --mythic-suggest-bg: #252526;
+  --mythic-suggest-border: #454545;
+  --mythic-suggest-fg: #cccccc;
+  --mythic-suggest-selected-bg: #04395e;
+  --mythic-suggest-selected-fg: #ffffff;
+  --mythic-suggest-hover-bg: #2a2d2e;
+  --mythic-suggest-highlight-fg: #2aaaff;
+  --mythic-suggest-focus-highlight-fg: #2aaaff;
+  --mythic-suggest-status-fg: rgba(204, 204, 204, 0.65);
+  --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+
   display: none;
   flex-direction: column;
   position: absolute;
   top: 0;
   left: 0;
+  width: 430px;
   min-width: 220px;
-  max-width: 360px;
+  max-width: 430px;
   z-index: 2500;
-  border: 1px solid var(--mythic-toolbar-border, #334155);
-  border-radius: 6px;
-  background: var(--mythic-toolbar-bg, #1e293b);
-  color: var(--mythic-editor-fg, #e2e8f0);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
+  border: 1px solid var(--mythic-suggest-border);
+  border-radius: 4px;
+  background-color: var(--mythic-suggest-bg);
+  color: var(--mythic-suggest-fg);
+  box-shadow: var(--mythic-suggest-shadow);
+  font-family: var(--mythic-suggest-font-family, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace);
+  font-size: var(--mythic-suggest-font-size, 13px);
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
   touch-action: pan-y;
   will-change: transform;
+  box-sizing: border-box;
 }
 
 .mythic-suggest-widget.visible {
   display: flex;
 }
 
-.mythic-suggest-main {
-  display: flex;
-  align-items: flex-start;
-  position: relative;
+.mythic-suggest-widget.message {
+  flex-direction: row;
+  align-items: center;
+}
+
+.mythic-suggest-message {
+  padding: 0 10px 0 22px;
+  height: var(--mythic-suggest-line-height, 22px);
+  line-height: var(--mythic-suggest-line-height, 22px);
+  font-size: var(--mythic-suggest-font-size, 13px);
+  color: var(--mythic-suggest-fg);
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mythic-suggest-list {
   flex: 1;
+  width: 100%;
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   position: relative;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(121, 121, 121, 0.45) transparent;
+}
+
+.mythic-suggest-list::-webkit-scrollbar,
+.mythic-suggest-details-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.mythic-suggest-list::-webkit-scrollbar-track,
+.mythic-suggest-details-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mythic-suggest-list::-webkit-scrollbar-thumb,
+.mythic-suggest-details-scroll::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.4);
+  border-radius: 3px;
+}
+
+.mythic-suggest-list::-webkit-scrollbar-thumb:hover,
+.mythic-suggest-details-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(121, 121, 121, 0.65);
 }
 
 .mythic-suggest-scroll-spacer {
@@ -507,140 +555,456 @@
 .mythic-suggest-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 28px 0 8px;
   box-sizing: border-box;
-  cursor: pointer;
+  padding: 0 10px 0 4px;
   white-space: nowrap;
+  cursor: pointer;
   overflow: hidden;
+  color: var(--mythic-suggest-fg);
 }
 
-.mythic-suggest-row:hover {
-  background: rgba(148, 163, 184, 0.12);
+.mythic-suggest-row:hover:not(.focused) {
+  background-color: var(--mythic-suggest-hover-bg);
 }
 
 .mythic-suggest-row.focused {
-  background: var(--mythic-selection-bg, rgba(56, 189, 248, 0.25));
-  color: #ffffff;
+  background-color: var(--mythic-suggest-selected-bg);
+  color: var(--mythic-suggest-selected-fg);
+  outline: 1px solid rgba(0, 127, 212, 0.45);
+  outline-offset: -1px;
 }
 
-.mythic-suggest-kind {
+.mythic-suggest-row.deprecated .mythic-suggest-label {
+  opacity: 0.66;
+  text-decoration: line-through;
+}
+
+.mythic-suggest-contents {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 2px;
+}
+
+.mythic-suggest-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 100%;
+  overflow: hidden;
+  white-space: pre;
+  position: relative;
+}
+
+/* VS Code Symbol Icons */
+.mythic-suggest-icon {
   flex-shrink: 0;
-  min-width: 24px;
-  padding: 1px 4px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  text-align: center;
-  text-transform: uppercase;
-  background: rgba(148, 163, 184, 0.18);
-  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: 5px;
+  color: var(--mythic-suggest-fg);
 }
 
-.mythic-suggest-kind-function,
-.mythic-suggest-kind-method {
-  background: rgba(168, 85, 247, 0.2);
-  color: #c084fc;
+.mythic-suggest-widget.no-icons .mythic-suggest-icon {
+  display: none;
 }
 
-.mythic-suggest-kind-keyword {
-  background: rgba(236, 72, 153, 0.18);
-  color: #f472b6;
+.mythic-suggest-icon.customcolor {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.mythic-suggest-kind-snippet {
-  background: rgba(34, 197, 94, 0.18);
-  color: #4ade80;
+.mythic-suggest-colorspan {
+  width: 11px;
+  height: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 2px;
+  box-sizing: border-box;
+  display: inline-block;
 }
 
-.mythic-suggest-kind-variable,
-.mythic-suggest-kind-property,
-.mythic-suggest-kind-field {
-  background: rgba(56, 189, 248, 0.2);
-  color: #38bdf8;
+/* VS Code Symbol Icon Semantic Colors (symbolIcons.ts) */
+.mythic-suggest-icon.codicon-symbol-method,
+.mythic-suggest-icon.codicon-symbol-function,
+.mythic-suggest-icon.codicon-symbol-constructor {
+  color: #b180d7;
 }
 
-.mythic-suggest-kind-class,
-.mythic-suggest-kind-interface,
-.mythic-suggest-kind-type {
-  background: rgba(245, 158, 11, 0.2);
-  color: #fbbf24;
+.mythic-suggest-icon.codicon-symbol-variable,
+.mythic-suggest-icon.codicon-symbol-field,
+.mythic-suggest-icon.codicon-symbol-interface,
+.mythic-suggest-icon.codicon-symbol-enum-member {
+  color: #75beff;
+}
+
+.mythic-suggest-icon.codicon-symbol-class,
+.mythic-suggest-icon.codicon-symbol-enum,
+.mythic-suggest-icon.codicon-symbol-event {
+  color: #ee9d28;
+}
+
+.mythic-suggest-icon.codicon-symbol-property,
+.mythic-suggest-icon.codicon-symbol-keyword,
+.mythic-suggest-icon.codicon-symbol-snippet,
+.mythic-suggest-icon.codicon-symbol-constant,
+.mythic-suggest-icon.codicon-symbol-module,
+.mythic-suggest-icon.codicon-symbol-struct,
+.mythic-suggest-icon.codicon-symbol-operator,
+.mythic-suggest-icon.codicon-symbol-unit,
+.mythic-suggest-icon.codicon-symbol-value,
+.mythic-suggest-icon.codicon-symbol-reference,
+.mythic-suggest-icon.codicon-symbol-type-parameter,
+.mythic-suggest-icon.codicon-symbol-file,
+.mythic-suggest-icon.codicon-symbol-folder,
+.mythic-suggest-icon.codicon-symbol-color,
+.mythic-suggest-icon.codicon-symbol-text {
+  color: var(--mythic-suggest-fg);
+}
+
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-property,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-keyword,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-snippet,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-constant,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-module,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-struct,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-operator,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-unit,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-value,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-reference,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-type-parameter,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-file,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-folder,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-color,
+.mythic-suggest-row.focused .mythic-suggest-icon.codicon-symbol-text {
+  color: var(--mythic-suggest-selected-fg);
+}
+
+.mythic-suggest-left {
+  display: flex;
+  align-items: baseline;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .mythic-suggest-label {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
 }
 
 .mythic-suggest-highlight {
-  color: #38bdf8;
+  color: var(--mythic-suggest-highlight-fg);
   font-weight: 700;
+}
+
+.mythic-suggest-row.focused .mythic-suggest-highlight {
+  color: var(--mythic-suggest-focus-highlight-fg);
+}
+
+.mythic-suggest-signature {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.6;
+}
+
+.mythic-suggest-qualifier {
+  margin-left: 10px;
+  opacity: 0.5;
+  font-size: 85%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mythic-suggest-right {
+  display: flex;
+  align-items: center;
+  flex: 0 4 auto;
+  max-width: 65%;
+  overflow: hidden;
 }
 
 .mythic-suggest-detail {
-  flex-shrink: 0;
-  max-width: 110px;
+  display: none;
+  font-size: 85%;
+  margin-left: 1em;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 11px;
-  color: #94a3b8;
+  white-space: nowrap;
+  color: var(--mythic-suggest-fg);
+  opacity: 0.78;
 }
 
-.mythic-suggest-info-btn {
+.mythic-suggest-row.focused .mythic-suggest-detail {
+  color: var(--mythic-suggest-selected-fg);
+  opacity: 0.85;
+}
+
+/* VS Code rule: show string-label details on focused row when details overlay isn't open; always show structured label descriptions */
+.mythic-suggest-widget:not(.shows-details):not(.no-inline-details) .mythic-suggest-row.focused > .mythic-suggest-contents > .mythic-suggest-main > .mythic-suggest-right > .mythic-suggest-detail {
+  display: inline;
+}
+
+.mythic-suggest-widget:not(.no-inline-details) .mythic-suggest-row:not(.string-label) > .mythic-suggest-contents > .mythic-suggest-main > .mythic-suggest-right > .mythic-suggest-detail {
+  display: inline;
+}
+
+.mythic-suggest-widget.no-inline-details .mythic-suggest-detail {
+  display: none !important;
+}
+
+/* Read More chevron (shown on focused hover / compact touch when status bar is off) */
+.mythic-suggest-readmore {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 4px;
+  flex-shrink: 0;
+  color: inherit;
+  opacity: 0.8;
+  cursor: pointer;
+  visibility: hidden;
+}
+
+.mythic-suggest-widget:not(.with-status-bar):not(.docs-side) .mythic-suggest-row.focused.string-label .mythic-suggest-readmore {
+  display: inline-flex;
+}
+
+.mythic-suggest-widget:not(.with-status-bar):not(.docs-side) .mythic-suggest-row.focused:hover .mythic-suggest-readmore {
+  visibility: visible;
+}
+
+.mythic-suggest-readmore:hover {
+  opacity: 1;
+}
+
+/* VS Code Bottom Status Bar */
+.mythic-suggest-status-bar {
+  box-sizing: border-box;
+  display: none;
+  flex-flow: row nowrap;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 22px;
+  padding: 0 8px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11px;
+  color: var(--mythic-suggest-status-fg);
+  border-top: 1px solid var(--mythic-suggest-border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mythic-suggest-widget.with-status-bar .mythic-suggest-status-bar {
+  display: flex;
+}
+
+.mythic-suggest-status-left {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mythic-suggest-status-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.mythic-suggest-status-action {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  margin: 0;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--mythic-suggest-status-fg);
+  cursor: pointer;
+}
+
+.mythic-suggest-status-action:hover {
+  color: var(--mythic-suggest-fg);
+}
+
+/* Resize Sash */
+.mythic-suggest-resize-sash {
   position: absolute;
-  top: 4px;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+  z-index: 3;
+}
+
+/* Floating VS Code Details Overlay */
+.mythic-suggest-details {
+  --mythic-suggest-bg: #252526;
+  --mythic-suggest-border: #454545;
+  --mythic-suggest-fg: #cccccc;
+  --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+
+  display: none;
+  flex-direction: column;
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2510;
+  border: 1px solid var(--mythic-suggest-border);
+  border-radius: 4px;
+  background-color: var(--mythic-suggest-bg);
+  color: var(--mythic-suggest-fg);
+  box-shadow: var(--mythic-suggest-shadow);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: var(--mythic-suggest-font-size, 12.5px);
+  line-height: 1.45;
+  overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
+  box-sizing: border-box;
+  will-change: transform;
+}
+
+.mythic-suggest-details-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(121, 121, 121, 0.45) transparent;
+}
+
+.mythic-suggest-details-header {
+  position: relative;
+  min-height: 22px;
+}
+
+.mythic-suggest-details-type {
+  margin: 0 24px 0 0;
+  padding: 5px 8px;
+  font-family: var(--mythic-suggest-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: inherit;
+  opacity: 0.78;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mythic-suggest-details.detail-and-doc .mythic-suggest-details-type {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding-bottom: 6px;
+}
+
+.mythic-suggest-details-close {
+  position: absolute;
+  top: 3px;
   right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 20px;
   height: 20px;
   padding: 0;
-  border: 1px solid var(--mythic-toolbar-border, #334155);
-  border-radius: 4px;
-  background: rgba(15, 23, 42, 0.65);
-  color: #94a3b8;
-  font-size: 11px;
-  font-weight: 700;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--mythic-suggest-fg);
+  opacity: 0.75;
   cursor: pointer;
-  z-index: 2;
 }
 
-.mythic-suggest-info-btn.active {
-  color: #38bdf8;
-  border-color: #38bdf8;
+.mythic-suggest-details-close:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
 }
 
-.mythic-suggest-details {
-  padding: 6px 10px;
-  border-top: 1px solid var(--mythic-toolbar-border, #334155);
-  background: rgba(15, 23, 42, 0.72);
-  font-size: 11.5px;
-  line-height: 1.4;
-  max-height: 96px;
-  overflow-y: auto;
-}
-
-.mythic-suggest-details-title {
-  font-weight: 600;
-  color: #e2e8f0;
-  margin-bottom: 2px;
-}
-
-.mythic-suggest-details-body {
-  color: #94a3b8;
+.mythic-suggest-details-docs {
+  margin: 0;
+  padding: 6px 8px;
   white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--mythic-suggest-fg);
+}
+
+.mythic-suggest-details-header.no-type + .mythic-suggest-details-docs {
+  padding-right: 26px;
+}
+
+.mythic-suggest-details-docs.markdown-docs {
+  white-space: normal;
+}
+
+.mythic-suggest-details-docs.markdown-docs p {
+  margin: 0 0 6px 0;
+}
+
+.mythic-suggest-details-docs.markdown-docs p:last-child {
+  margin-bottom: 0;
+}
+
+.mythic-suggest-details-docs.markdown-docs code {
+  font-family: var(--mythic-suggest-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 0.92em;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+.mythic-suggest-details-docs.markdown-docs pre.mythic-suggest-md-codeblock {
+  margin: 6px 0;
+  padding: 6px 8px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  overflow-x: auto;
+}
+
+.mythic-suggest-details-docs.markdown-docs pre.mythic-suggest-md-codeblock code {
+  background: transparent;
+  padding: 0;
+}
+
+.mythic-suggest-details-docs.markdown-docs ul,
+.mythic-suggest-details-docs.markdown-docs ol {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.mythic-suggest-details-docs.markdown-docs a {
+  color: #3794ff;
+  text-decoration: none;
+}
+
+.mythic-suggest-details-docs.markdown-docs a:hover {
+  text-decoration: underline;
+}
+
+.mythic-suggest-md-heading {
+  font-weight: 600;
+  margin: 4px 0;
 }
 
 @media (max-width: 600px) {
   .mythic-suggest-widget {
-    min-width: 190px;
-    font-size: 14px;
+    min-width: 200px;
   }
 
   .mythic-suggest-row {
-    padding: 0 30px 0 10px;
+    padding: 0 10px 0 6px;
+  }
+
+  .mythic-suggest-resize-sash {
+    display: none;
   }
 }
 

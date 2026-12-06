@@ -3,6 +3,7 @@ import { Position } from '../../src/core/model/Position';
 import { CompletionModel, LineContext } from '../../src/core/suggest/CompletionModel';
 import {
   CompletionItemKind,
+  CompletionItemTag,
   ICompletionProvider,
   ResolvedCompletionItem
 } from '../../src/core/suggest/CompletionTypes';
@@ -302,5 +303,108 @@ describe('ViewSuggestWidget', () => {
     });
     expect(tapPrevented).toBe(true);
     expect(selected).toEqual([1]);
+  });
+
+  it('renders VS Code symbol icons, color swatches, structured labels, and deprecated tags', () => {
+    const widget = new ViewSuggestWidget(root as unknown as HTMLElement, {
+      getScrolledVisiblePosition: () => ({ top: 20, left: 20, height: 20 }),
+      getViewportBounds: () => ({ width: 1000, height: 700 }),
+      getFontInfo: () => ({ fontFamily: 'JetBrains Mono', fontSize: 13, lineHeight: 21 })
+    });
+
+    const pos = new Position(1, 2);
+    const items = [
+      new ResolvedCompletionItem(
+        pos,
+        {
+          label: { label: 'fetchData', detail: '(url: string)', description: 'api/client' },
+          kind: CompletionItemKind.Method,
+          tags: [CompletionItemTag.Deprecated]
+        },
+        { suggestions: [] },
+        dummyProvider
+      ),
+      new ResolvedCompletionItem(
+        pos,
+        {
+          label: '#38bdf8',
+          kind: CompletionItemKind.Color
+        },
+        { suggestions: [] },
+        dummyProvider
+      )
+    ];
+
+    widget.show(items, 0, pos);
+
+    const rows = findAllByClass(widget.element as unknown as MockElement, 'mythic-suggest-row');
+    expect(rows.length).toBe(2);
+    expect(rows[0].classList.contains('deprecated')).toBe(true);
+    expect(rows[0].classList.contains('string-label')).toBe(false);
+    expect(findAllByClass(rows[0], 'codicon-symbol-method').length).toBe(1);
+    expect(findAllByClass(rows[0], 'mythic-suggest-signature')[0].textContent).toBe('(url: string)');
+    expect(findAllByClass(rows[0], 'mythic-suggest-qualifier')[0].textContent).toBe('api/client');
+
+    const swatches = findAllByClass(rows[1], 'mythic-suggest-colorspan');
+    expect(swatches.length).toBe(1);
+    expect(swatches[0].style.backgroundColor).toBe('#38bdf8');
+  });
+
+  it('docks floating details overlay on the side with Markdown rendering and supports message states', () => {
+    const widget = new ViewSuggestWidget(root as unknown as HTMLElement, {
+      getScrolledVisiblePosition: () => ({ top: 40, left: 60, height: 20 }),
+      getViewportBounds: () => ({ width: 1200, height: 800 })
+    });
+
+    const pos = new Position(1, 4);
+    const items = [
+      new ResolvedCompletionItem(
+        pos,
+        {
+          label: 'console',
+          kind: CompletionItemKind.Variable,
+          detail: 'var console: Console',
+          documentation: {
+            value: 'Logs output.\n\n```ts\nconsole.log("hi");\n```\n\nUse `warn` for warnings.'
+          }
+        },
+        { suggestions: [] },
+        dummyProvider
+      )
+    ];
+
+    widget.show(items, 0, pos);
+    widget.toggleDetails(true);
+
+    expect(widget.detailsVisible).toBe(true);
+    expect(widget.element.classList.contains('shows-details')).toBe(true);
+    expect(widget.element.classList.contains('docs-side')).toBe(true);
+
+    const detailsOverlay = findAllByClass(root, 'mythic-suggest-details')[0];
+    expect(detailsOverlay.style.display).toBe('flex');
+    expect(findAllByClass(detailsOverlay, 'mythic-suggest-md-codeblock').length).toBe(1);
+
+    const closeBtn = findAllByClass(detailsOverlay, 'mythic-suggest-details-close')[0];
+    detailsOverlay.dispatchEvent({
+      type: 'click',
+      target: closeBtn,
+      stopPropagation: () => {}
+    });
+    expect(widget.detailsVisible).toBe(false);
+    expect(detailsOverlay.style.display).toBe('none');
+
+    widget.showLoading(pos);
+    expect(widget.element.classList.contains('message')).toBe(true);
+    expect(findAllByClass(widget.element as unknown as MockElement, 'mythic-suggest-message')[0].textContent).toBe(
+      'Loading...'
+    );
+
+    widget.showEmpty(pos);
+    expect(findAllByClass(widget.element as unknown as MockElement, 'mythic-suggest-message')[0].textContent).toBe(
+      'No suggestions.'
+    );
+
+    widget.dispose();
+    expect(root.childNodes.length).toBe(0);
   });
 });

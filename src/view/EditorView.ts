@@ -270,6 +270,11 @@ export class EditorView implements IEditorTouchHost {
           width: this.viewport.width || this.rootElement.clientWidth || 800,
           height: this.viewport.height || this.rootElement.clientHeight || 600
         }),
+        getFontInfo: () => ({
+          fontFamily: this.metrics.fontFamily,
+          fontSize: this.metrics.fontSize,
+          lineHeight: this.metrics.lineHeight
+        }),
         getIndentationSettings: () => ({
           tabSize: this.tabSize,
           insertSpaces: true
@@ -1964,6 +1969,7 @@ export class EditorView implements IEditorTouchHost {
       const pixelLeft = this.getPixelOffsetForViewPosition(viewPos);
       this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
       this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+      this.suggestController.refreshOptions();
       return;
     }
     if (newOptions.folding !== undefined && newOptions.folding !== this.foldingEnabled) {
@@ -2185,7 +2191,7 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.addEventListener('mousedown', (e: MouseEvent) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
         return;
       }
       this.isPointerDown = true;
@@ -2215,7 +2221,7 @@ export class EditorView implements IEditorTouchHost {
 
     this.rootElement.addEventListener('click', (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
         return;
       }
       if (target?.closest?.('.mythic-inline-folded')) {

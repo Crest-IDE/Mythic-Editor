@@ -50,6 +50,21 @@ export enum InsertTextRule {
   InsertAsSnippet = 4
 }
 
+export enum CompletionItemTag {
+  Deprecated = 1
+}
+
+export interface ICompletionItemLabel {
+  label: string;
+  detail?: string;
+  description?: string;
+}
+
+export interface IMarkdownString {
+  value: string;
+  isTrusted?: boolean;
+}
+
 export interface ICompletionRange {
   insert: IRange;
   replace: IRange;
@@ -61,10 +76,11 @@ export interface ITextEdit {
 }
 
 export interface ICompletionItem {
-  label: string;
+  label: string | ICompletionItemLabel;
   kind?: CompletionItemKind;
+  tags?: CompletionItemTag[];
   detail?: string;
-  documentation?: string;
+  documentation?: string | IMarkdownString;
   sortText?: string;
   filterText?: string;
   preselect?: boolean;
@@ -123,6 +139,9 @@ export interface ISuggestOptions {
   localityBonus?: boolean;
   reopenOnDelete?: boolean;
   snippetsPreventQuickSuggestions?: boolean;
+  showIcons?: boolean;
+  showInlineDetails?: boolean;
+  showStatusBar?: boolean;
 }
 
 export function isCompletionRange(range: IRange | ICompletionRange): range is ICompletionRange {
@@ -170,7 +189,10 @@ export class ResolvedCompletionItem {
     readonly container: ICompletionList,
     readonly provider: ICompletionProvider
   ) {
-    this.textLabel = completion.label ?? '';
+    this.textLabel =
+      typeof completion.label === 'string'
+        ? completion.label
+        : (completion.label?.label ?? '');
     this.labelLow = this.textLabel.toLowerCase();
     this.isInvalid = !this.textLabel;
 
