@@ -234,6 +234,11 @@ export class EditorView implements IEditorTouchHost {
       onBeforeKeyDown: (e) => this.suggestController.handleKeyDown(e),
       onCompositionStart: () => this.suggestController.onDidCompositionStart(),
       onCompositionEnd: () => this.suggestController.onDidCompositionEnd(),
+      onSelectionOffsetChange: (startOff, endOff) => this.handleInputSelectionOffsetChange(startOff, endOff),
+      onReplaceRange: (startOff, endOff, text) => {
+        const range = this.buffer.getRangeAt(startOff, Math.max(0, endOff - startOff));
+        this.applyTransactionalEdit([{ range, text }], undefined, true, true);
+      },
       onSave: () => this.options.onSave?.(this.buffer.getText()),
       onUndo: () => this.undo(),
       onRedo: () => this.redo()
@@ -1752,6 +1757,105 @@ export class EditorView implements IEditorTouchHost {
     this.touchSelectionController?.scheduleUiUpdate();
   }
 
+  private snapOffsetToSurrogateBoundary(offset: number): number {
+    const docLen = this.buffer.getLength();
+    if (offset <= 0) return 0;
+    if (offset >= docLen) return docLen;
+    const pos = this.buffer.getPositionAt(offset);
+    if (pos.column <= 1) return offset;
+    const line = this.buffer.getLineContent(pos.lineNumber);
+    const idx = pos.column - 1;
+    if (idx > 0 && idx < line.length) {
+      const code = line.charCodeAt(idx);
+      const prev = line.charCodeAt(idx - 1);
+      if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+        return offset - 1;
+      }
+    }
+    return offset;
+  }
+
+  private snapPositionOutOfHiddenFold(pos: Position, movingForward: boolean): Position {
+    if (!this.foldingModel.hasCollapsedFolds() || !this.foldingModel.isLineHidden(pos.lineNumber)) {
+      return pos;
+    }
+    const enclosing = this.foldingModel.findEnclosingCollapsedRange(pos.lineNumber);
+    if (!enclosing) return pos;
+    if (movingForward) {
+      const nextVisible = enclosing.endLineNumber + 1;
+      if (nextVisible <= this.buffer.getLineCount() && !this.foldingModel.isLineHidden(nextVisible)) {
+        return new Position(nextVisible, 1);
+      }
+    }
+    const headerLen = this.buffer.getLineLength(enclosing.startLineNumber);
+    return new Position(enclosing.startLineNumber, headerLen + 1);
+  }
+
+  private handleInputSelectionOffsetChange(startOffset: number, endOffset: number): void {
+    const docLen = this.buffer.getLength();
+    const prevOffset = this.buffer.getOffsetAt(this.selection.getPosition());
+    const clampedStart = this.snapOffsetToSurrogateBoundary(Math.max(0, Math.min(startOffset, docLen)));
+    const clampedEnd = this.snapOffsetToSurrogateBoundary(Math.max(0, Math.min(endOffset, docLen)));
+
+    const movingForward = clampedEnd > prevOffset;
+    const startPos = this.snapPositionOutOfHiddenFold(this.buffer.getPositionAt(clampedStart), movingForward);
+    const endPos = this.snapPositionOutOfHiddenFold(this.buffer.getPositionAt(clampedEnd), movingForward);
+
+    this.editStack.pushStackElement();
+    this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column));
+    this.suggestController.onDidChangeSelection(this.selection, 'keyboard');
+  }
+
+  private syncInputContext(preserveWindowIfInside: boolean = false): void {
+    const docLen = this.buffer.getLength();
+    const selStartPos = this.selection.getStartPosition();
+    const selEndPos = this.selection.getEndPosition();
+    const selStart = this.buffer.getOffsetAt(selStartPos);
+    const selEnd = this.buffer.getOffsetAt(selEndPos);
+
+    if (selEnd - selStart > 256) {
+      this.inputController.setContext('', 0, 0, selStart, false);
+      return;
+    }
+
+    const WINDOW_RADIUS = 120;
+    const MARGIN_THRESHOLD = 16;
+
+    if (preserveWindowIfInside) {
+      const existing = this.inputController.getContextWindow();
+      const existingEnd = existing.baseOffset + existing.value.length;
+      const leftMarginOk = existing.baseOffset === 0 || selStart - existing.baseOffset >= MARGIN_THRESHOLD;
+      const rightMarginOk = existingEnd >= docLen || existingEnd - selEnd >= MARGIN_THRESHOLD;
+      if (
+        existing.value.length > 0 &&
+        selStart >= existing.baseOffset &&
+        selEnd <= existingEnd &&
+        leftMarginOk &&
+        rightMarginOk
+      ) {
+        this.inputController.setContext(
+          existing.value,
+          selStart - existing.baseOffset,
+          selEnd - existing.baseOffset,
+          existing.baseOffset,
+          true
+        );
+        return;
+      }
+    }
+
+    const winStart = this.snapOffsetToSurrogateBoundary(Math.max(0, selStart - WINDOW_RADIUS));
+    const winEnd = this.snapOffsetToSurrogateBoundary(Math.min(docLen, selEnd + WINDOW_RADIUS));
+    const startPos = this.buffer.getPositionAt(winStart);
+    const endPos = this.buffer.getPositionAt(winEnd);
+    const windowText =
+      winEnd > winStart
+        ? this.buffer.getValueInRange(new Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column))
+        : '';
+
+    this.inputController.setContext(windowText, selStart - winStart, selEnd - winStart, winStart, true);
+  }
+
   setSelection(newSelection: Selection): void {
     this.selection = newSelection;
     const pos = newSelection.getPosition();
@@ -1761,6 +1865,7 @@ export class EditorView implements IEditorTouchHost {
 
     this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+    this.syncInputContext(true);
 
     const viewSelection = this.convertModelRangeToViewRange(newSelection);
     this.selectionOverlay.update(
@@ -2194,6 +2299,7 @@ export class EditorView implements IEditorTouchHost {
 
     this.cursor.updatePosition(viewPos, viewLineContent, pixelLeft);
     this.inputController.updatePosition(viewPos, viewLineContent, pixelLeft);
+    this.syncInputContext(false);
     this.lineHighlight.update(
       highlightRange.activeViewLine,
       this.selection.isEmpty(),
