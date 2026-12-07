@@ -111,6 +111,7 @@ export class EditorView implements IEditorTouchHost {
 
   private selection: Selection = new Selection(1, 1, 1, 1);
   private isPointerDown: boolean = false;
+  private didDragPointer: boolean = false;
   private isFocused: boolean = true;
   private selectionAnchor: Position = new Position(1, 1);
   private maxLineWidth: number = 0;
@@ -743,6 +744,27 @@ export class EditorView implements IEditorTouchHost {
 
     this.editStack.pushStackElement();
     this.refreshLines({ startModelLine: startLine, prevLineCount, endModelLineAfter: endLine, treeEdits });
+    const clampedStartCol = Math.min(
+      this.selection.selectionStartColumn,
+      this.buffer.getLineLength(this.selection.selectionStartLineNumber) + 1
+    );
+    const clampedPosCol = Math.min(
+      this.selection.positionColumn,
+      this.buffer.getLineLength(this.selection.positionLineNumber) + 1
+    );
+    if (
+      clampedStartCol !== this.selection.selectionStartColumn ||
+      clampedPosCol !== this.selection.positionColumn
+    ) {
+      this.applySelectionState(
+        new Selection(
+          this.selection.selectionStartLineNumber,
+          clampedStartCol,
+          this.selection.positionLineNumber,
+          clampedPosCol
+        )
+      );
+    }
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -2123,7 +2145,26 @@ export class EditorView implements IEditorTouchHost {
 
     const startModelLine = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
     const endModelLine = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
-    this.viewDecorations.render(startModelLine, endModelLine, this.buffer);
+    this.viewDecorations.render(startModelLine, endModelLine, this.buffer, {
+      isLineHidden: (modelLineNumber: number) => this.foldingModel.isLineHidden(modelLineNumber),
+      getViewLinesForModelLine: (modelLineNumber: number) => {
+        if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
+          return { startViewLine: modelLineNumber, endViewLine: modelLineNumber };
+        }
+        const idx = modelLineNumber - 1;
+        const startViewLine = this.prefixSumComputer.getViewLineNumber(idx, 0) + 1;
+        const count =
+          this.prefixSumComputer.getPrefixSum(idx) -
+          (idx > 0 ? this.prefixSumComputer.getPrefixSum(idx - 1) : 0);
+        const endViewLine = startViewLine + Math.max(0, count - 1);
+        return { startViewLine, endViewLine };
+      },
+      convertModelPositionToViewPosition: (modelLineNumber: number, column: number) => {
+        const vp = this.convertModelPositionToViewPosition(new Position(modelLineNumber, column));
+        return { viewLineNumber: vp.lineNumber, viewColumn: vp.column };
+      },
+      getViewLineContent: (viewLineNumber: number) => this.getViewLineContent(viewLineNumber)
+    });
 
     if (scrollOnly && !wrapsChanged) {
       return;
@@ -2195,6 +2236,7 @@ export class EditorView implements IEditorTouchHost {
         return;
       }
       this.isPointerDown = true;
+      this.didDragPointer = false;
       const pos = getPosFromEvent(e.clientX, e.clientY);
       this.selectionAnchor = pos;
       this.setSelection(new Selection(pos.lineNumber, pos.column, pos.lineNumber, pos.column));
@@ -2205,6 +2247,9 @@ export class EditorView implements IEditorTouchHost {
     window.addEventListener('mousemove', (e: MouseEvent) => {
       if (!this.isPointerDown) return;
       const currentPos = getPosFromEvent(e.clientX, e.clientY);
+      if (!currentPos.equals(this.selectionAnchor)) {
+        this.didDragPointer = true;
+      }
       this.setSelection(
         new Selection(
           this.selectionAnchor.lineNumber,
@@ -2220,6 +2265,10 @@ export class EditorView implements IEditorTouchHost {
     });
 
     this.rootElement.addEventListener('click', (e: MouseEvent) => {
+      if (this.didDragPointer) {
+        this.didDragPointer = false;
+        return;
+      }
       const target = e.target as HTMLElement;
       if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
         return;
@@ -2969,6 +3018,9 @@ export class EditorView implements IEditorTouchHost {
     this.editStack.pushStackElement();
 
     this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter: newPos.lineNumber, treeEdits });
+    if (this.foldingModel.expandLines([newPos.lineNumber])) {
+      this.recomputeWraps();
+    }
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -2987,8 +3039,14 @@ export class EditorView implements IEditorTouchHost {
           const lineContent = this.buffer.getLineContent(nextLine);
           nextCol = CursorColumns.prevGraphemeBoundary(lineContent, nextCol);
         } else if (nextLine > 1) {
-          nextLine--;
-          nextCol = this.buffer.getLineLength(nextLine) + 1;
+          let targetLine = nextLine - 1;
+          while (targetLine > 1 && this.foldingModel.isLineHidden(targetLine)) {
+            targetLine--;
+          }
+          if (!this.foldingModel.isLineHidden(targetLine)) {
+            nextLine = targetLine;
+            nextCol = this.buffer.getLineLength(nextLine) + 1;
+          }
         }
         break;
       case 'right':
@@ -2996,8 +3054,15 @@ export class EditorView implements IEditorTouchHost {
           const lineContent = this.buffer.getLineContent(nextLine);
           nextCol = CursorColumns.nextGraphemeBoundary(lineContent, nextCol);
         } else if (nextLine < this.buffer.getLineCount()) {
-          nextLine++;
-          nextCol = 1;
+          const lineCount = this.buffer.getLineCount();
+          let targetLine = nextLine + 1;
+          while (targetLine <= lineCount && this.foldingModel.isLineHidden(targetLine)) {
+            targetLine++;
+          }
+          if (targetLine <= lineCount) {
+            nextLine = targetLine;
+            nextCol = 1;
+          }
         }
         break;
       case 'up':

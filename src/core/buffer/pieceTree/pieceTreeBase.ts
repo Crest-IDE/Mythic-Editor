@@ -434,6 +434,9 @@ export class PieceTreeBase implements IRbTree {
       const startOffset = this.getOffsetAt(lineNumber, 1);
       return this.getLength() - startOffset;
     }
+    if (!this._EOLNormalized) {
+      return this.getLineContent(lineNumber).length;
+    }
     return this.getOffsetAt(lineNumber + 1, 1) - this.getOffsetAt(lineNumber, 1) - this._EOLLength;
   }
 

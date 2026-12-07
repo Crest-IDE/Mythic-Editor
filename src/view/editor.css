@@ -508,6 +508,12 @@
   background-color: var(--mythic-deco-line-bg, rgba(255, 200, 50, 0.14));
 }
 
+.mythic-deco-inline-range {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
 /* VS Code-faithful Suggest / Completion Widget & Details Overlay */
 .mythic-suggest-widget {
   --mythic-suggest-bg: #252526;
@@ -1080,4 +1086,41 @@
   opacity: 0.72;
   color: var(--mythic-deco-after-fg, #9ca3af);
   white-space: nowrap;
+}
+
+/* Diff Editor (Side-by-Side & Mobile Inline) */
+.mythic-diff-editor {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+  background-color: var(--mythic-editor-bg, #282c34);
+}
+
+.mythic-diff-editor.side-by-side {
+  flex-direction: row;
+}
+
+.mythic-diff-editor.inline {
+  flex-direction: column;
+}
+
+.mythic-diff-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mythic-diff-editor.side-by-side .mythic-diff-pane {
+  flex: 1 1 50%;
+  width: 50%;
+}
+
+.mythic-diff-editor.side-by-side .mythic-diff-original {
+  border-right: 2px solid var(--mythic-diff-divider, rgba(255, 255, 255, 0.14));
 }

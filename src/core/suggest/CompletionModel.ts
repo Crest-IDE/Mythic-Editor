@@ -122,7 +122,10 @@ export class CompletionModel {
   }
 
   private _createCachedState(): void {
-    this._itemsByProvider = new Map();
+    const rebuildByProvider = this._refilterKind === Refilter.All || !this._itemsByProvider;
+    if (rebuildByProvider) {
+      this._itemsByProvider = new Map();
+    }
 
     const { leadingLineContent, characterCountDelta } = this._lineContext;
     let word = '';
@@ -144,15 +147,17 @@ export class CompletionModel {
         continue;
       }
 
-      if (item.provider !== lastProvider) {
-        lastProvider = item.provider;
-        lastProviderArr = this._itemsByProvider.get(lastProvider);
-        if (!lastProviderArr) {
-          lastProviderArr = [];
-          this._itemsByProvider.set(lastProvider, lastProviderArr);
+      if (rebuildByProvider) {
+        if (item.provider !== lastProvider) {
+          lastProvider = item.provider;
+          lastProviderArr = this._itemsByProvider!.get(lastProvider);
+          if (!lastProviderArr) {
+            lastProviderArr = [];
+            this._itemsByProvider!.set(lastProvider, lastProviderArr);
+          }
         }
+        lastProviderArr!.push(item);
       }
-      lastProviderArr!.push(item);
 
       if (hideSnippets && item.completion.kind === CompletionItemKind.Snippet) {
         continue;

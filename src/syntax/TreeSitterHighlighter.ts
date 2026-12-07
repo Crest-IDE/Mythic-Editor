@@ -135,6 +135,8 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private static readonly PREFIX_PARSE_MAX_BYTES = 24 * 1024;
   private static readonly TIME_SLICE_MICROS = 10_000;
   private static readonly MAX_ASYNC_PASSES = 1500;
+  private static readonly ASYNC_SLICE_YIELD_MS = 8;
+  private static readonly LARGE_EDIT_DEBOUNCE_MS = 120;
 
   private currentLanguage: string;
   private loadedParserLanguage: string | null = null;
@@ -145,6 +147,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private tokenizedLines: Set<number> = new Set();
   private parseGeneration = 0;
   private asyncParseTimer: ReturnType<typeof setTimeout> | null = null;
+  private largeEditDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private asyncParseInProgress = false;
   private isPartialTree = false;
   private asyncIdleResolvers: Array<() => void> = [];
@@ -410,6 +413,10 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
   private cancelAsyncParse(): void {
     this.parseGeneration++;
+    if (this.largeEditDebounceTimer !== null) {
+      clearTimeout(this.largeEditDebounceTimer);
+      this.largeEditDebounceTimer = null;
+    }
     if (this.asyncParseTimer !== null) {
       clearTimeout(this.asyncParseTimer);
       this.asyncParseTimer = null;
@@ -595,7 +602,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       }
 
       if (timedOut) {
-        this.asyncParseTimer = setTimeout(step, 0);
+        this.asyncParseTimer = setTimeout(step, TreeSitterHighlighter.ASYNC_SLICE_YIELD_MS);
         return;
       }
 
@@ -665,8 +672,28 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
       if (editList && editList.length > 0 && (this.isPartialTree || this.asyncParseInProgress)) {
         this.cancelAsyncParse();
-        this.parsePrefixSync(buffer, inputFn);
-        this.scheduleAsyncFullParse(buffer, this.parseGeneration);
+        if (this.tree) {
+          for (let i = 0; i < editList.length; i++) {
+            this.tree.edit(editList[i]);
+          }
+          if (editList.length === 1) {
+            this.applyCacheEditAndInvalidate(editList[0], []);
+          } else {
+            this.lineTokensMap.clear();
+            this.tokenizedLines.clear();
+          }
+        }
+        const gen = this.parseGeneration;
+        this.asyncParseInProgress = true;
+        this.largeEditDebounceTimer = setTimeout(() => {
+          this.largeEditDebounceTimer = null;
+          if (gen !== this.parseGeneration || this.buffer !== buffer || !this.parser) {
+            return;
+          }
+          const latestInput = this.createBufferInput(buffer);
+          this.parsePrefixSync(buffer, latestInput);
+          this.scheduleAsyncFullParse(buffer, gen);
+        }, TreeSitterHighlighter.LARGE_EDIT_DEBOUNCE_MS);
         return;
       }
 

@@ -5,6 +5,7 @@
 import { PieceTreeTextBuffer } from '../core/buffer/PieceTreeTextBuffer';
 import { Position } from '../core/model/Position';
 import { EditorView } from '../view/EditorView';
+import { DiffEditorView } from '../view/DiffEditorView';
 import { TreeSitterHighlighter } from '../syntax/TreeSitterHighlighter';
 import { runPlaygroundPerfBench } from './perfRunner';
 
@@ -116,6 +117,8 @@ const SAMPLE_LANGUAGES: Record<string, string> = {
 
 class PlaygroundApp {
   private editorView!: EditorView;
+  private diffEditorView: DiffEditorView | null = null;
+  private isDiffMode: boolean = false;
   private highlighter: TreeSitterHighlighter | null = null;
   private logBox: HTMLElement;
   private mountEl: HTMLElement;
@@ -166,6 +169,7 @@ class PlaygroundApp {
 
     updateStats();
     window.addEventListener('mouseup', updateStats);
+    window.addEventListener('click', updateStats);
     window.addEventListener('keyup', updateStats);
   }
 
@@ -210,6 +214,61 @@ class PlaygroundApp {
       if (this.editorView.redo()) {
         this.log('Redo executed');
       }
+    });
+
+    // In-browser Diff Editor Mode toggle
+    const diffBtn = document.getElementById('btn-diff') as HTMLButtonElement | null;
+    const diffNextBtn = document.getElementById('btn-diff-next') as HTMLButtonElement | null;
+    const diffLayoutBtn = document.getElementById('btn-diff-layout') as HTMLButtonElement | null;
+
+    diffBtn?.addEventListener('click', () => {
+      this.isDiffMode = !this.isDiffMode;
+      if (this.isDiffMode) {
+        this.mountEl.innerHTML = '';
+        const originalText = SAMPLES.basic;
+        const modifiedText = `// Welcome to Mythic Diff Editor!
+function calculateFibonacci(n: number, memo: Record<number, number> = {}): number {
+  if (n <= 1) return n;
+  if (memo[n] !== undefined) return memo[n];
+  memo[n] = calculateFibonacci(n - 1, memo) + calculateFibonacci(n - 2, memo);
+  return memo[n];
+}
+
+console.log('Fib(10):', calculateFibonacci(10));`;
+        this.diffEditorView = new DiffEditorView(this.mountEl, {
+          originalText,
+          modifiedText,
+          languageId: 'typescript',
+          renderSideBySide: true,
+          useInlineViewWhenSpaceIsLimited: false,
+          onDidUpdateDiff: (res) => {
+            this.log(`Diff updated: ${res.hunks} hunks (+${res.addedLines} / -${res.removedLines})`);
+          }
+        });
+        diffBtn.textContent = '✕ Exit Diff';
+        if (diffNextBtn) diffNextBtn.style.display = 'inline-block';
+        if (diffLayoutBtn) diffLayoutBtn.style.display = 'inline-block';
+      } else {
+        this.diffEditorView?.dispose();
+        this.diffEditorView = null;
+        diffBtn.textContent = '⚔️ Diff Mode';
+        if (diffNextBtn) diffNextBtn.style.display = 'none';
+        if (diffLayoutBtn) diffLayoutBtn.style.display = 'none';
+        const sampleSelect = document.getElementById('sample-select') as HTMLSelectElement | null;
+        const key = sampleSelect?.value || 'basic';
+        this.initEditor(SAMPLES[key] ?? SAMPLES.basic, SAMPLE_LANGUAGES[key] || 'typescript');
+      }
+    });
+
+    diffNextBtn?.addEventListener('click', () => {
+      this.diffEditorView?.nextChange();
+    });
+
+    diffLayoutBtn?.addEventListener('click', () => {
+      if (!this.diffEditorView) return;
+      const next = !this.diffEditorView.isSideBySide();
+      this.diffEditorView.setRenderSideBySide(next);
+      this.log(`Diff layout: ${next ? 'Side-by-Side' : 'Inline'}`);
     });
 
     // In-browser Perf Benchmark
@@ -298,8 +357,12 @@ class PlaygroundApp {
 
     // Resize handling
     window.addEventListener('resize', () => {
-      this.editorView.layout();
-      this.editorView.render();
+      if (this.isDiffMode && this.diffEditorView) {
+        this.diffEditorView.layout();
+      } else {
+        this.editorView.layout();
+        this.editorView.render();
+      }
     });
   }
 
