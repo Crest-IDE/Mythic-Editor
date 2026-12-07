@@ -40,6 +40,7 @@ export class ViewSelection {
 
     const startLine = selection.startLineNumber;
     const endLine = selection.endLineNumber;
+    const rects: Array<{ line: number; left: number; width: number }> = [];
 
     for (let line = startLine; line <= endLine; line++) {
       const lineContent = buffer.getLineContent(line);
@@ -77,15 +78,32 @@ export class ViewSelection {
       }
 
       if (width > 0) {
-        const rectEl = document.createElement('div');
-        rectEl.className = 'mythic-selection-rect';
-        rectEl.style.height = `${this.viewport.lineHeight}px`;
-        rectEl.style.transform = `translate3d(${left}px, ${this.viewport.getLineTop(line)}px, 0)`;
-        rectEl.style.width = `${width}px`;
-
-        this.container.appendChild(rectEl);
-        this.selectionElements.push(rectEl);
+        rects.push({ line, left, width });
       }
+    }
+
+    const radius = 4;
+    for (let i = 0; i < rects.length; i++) {
+      const cur = rects[i];
+      const rectEl = document.createElement('div');
+      rectEl.className = 'mythic-selection-rect';
+      rectEl.style.height = `${this.viewport.lineHeight}px`;
+      rectEl.style.transform = `translate3d(${cur.left}px, ${this.viewport.getLineTop(cur.line)}px, 0)`;
+      rectEl.style.width = `${cur.width}px`;
+
+      if (rects.length > 1) {
+        const prev = rects[i - 1];
+        const next = rects[i + 1];
+        const curRight = cur.left + cur.width;
+        const tl = prev && prev.left <= cur.left && prev.left + prev.width > cur.left ? 0 : radius;
+        const tr = prev && prev.left < curRight && prev.left + prev.width >= curRight ? 0 : radius;
+        const bl = next && next.left <= cur.left && next.left + next.width > cur.left ? 0 : radius;
+        const br = next && next.left < curRight && next.left + next.width >= curRight ? 0 : radius;
+        rectEl.style.borderRadius = `${tl}px ${tr}px ${br}px ${bl}px`;
+      }
+
+      this.container.appendChild(rectEl);
+      this.selectionElements.push(rectEl);
     }
   }
 
