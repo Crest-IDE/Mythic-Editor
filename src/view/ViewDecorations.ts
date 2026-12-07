@@ -133,11 +133,7 @@ export class ViewDecorations {
             el.style.left = `${left}px`;
             el.style.width = `${Math.max(4, right - left)}px`;
             if (item.color) {
-              if (isRangeLineBg) {
-                el.style.backgroundColor = item.color;
-              } else {
-                el.style.borderBottomColor = item.color;
-              }
+              el.style.backgroundColor = item.color;
             }
             fragment.appendChild(el);
           }
