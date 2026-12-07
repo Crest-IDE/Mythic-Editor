@@ -1802,6 +1802,8 @@ export class EditorView implements IEditorTouchHost {
     const endPos = this.snapPositionOutOfHiddenFold(this.buffer.getPositionAt(clampedEnd), movingForward);
 
     this.editStack.pushStackElement();
+    // Suppress floating toolbar & handles when IME/Gboard creates a range selection (e.g. Backspace swipe-delete)
+    this.touchSelectionController?.setSuppressSelectionUi(clampedStart !== clampedEnd);
     this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column));
     this.suggestController.onDidChangeSelection(this.selection, 'keyboard');
   }
@@ -1858,6 +1860,9 @@ export class EditorView implements IEditorTouchHost {
 
   setSelection(newSelection: Selection): void {
     this.selection = newSelection;
+    if (newSelection.isEmpty()) {
+      this.touchSelectionController?.setSuppressSelectionUi(false);
+    }
     const pos = newSelection.getPosition();
     const viewPos = this.convertModelPositionToViewPosition(pos);
     const viewLineContent = this.getViewLineContent(viewPos.lineNumber);

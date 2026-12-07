@@ -55,6 +55,7 @@ export class TouchSelectionController {
   private touchHasMoved: boolean = false;
   private isUserTouchDragging: boolean = false;
   private lastScrollTime: number = 0;
+  private suppressSelectionUi: boolean = false;
 
   private readonly HANDLE_SIZE: number = 24;
 
@@ -138,6 +139,17 @@ export class TouchSelectionController {
     this.endHandle.classList.remove('visible');
   }
 
+  /**
+   * Suppresses floating toolbar and selection handles (e.g. during IME Backspace drag selection).
+   */
+  setSuppressSelectionUi(suppress: boolean): void {
+    this.suppressSelectionUi = suppress;
+    if (suppress) {
+      this.hideToolbar();
+      this.hideHandles();
+    }
+  }
+
   private isMarginTarget(target: EventTarget | null): boolean {
     if (!target || !(target as HTMLElement).closest) return false;
     return !!((target as HTMLElement).closest('.mythic-gutter') || (target as HTMLElement).closest('.mythic-line-number'));
@@ -217,6 +229,10 @@ export class TouchSelectionController {
   }
 
   private updateHandles(wrapRect: DOMRect): void {
+    if (this.suppressSelectionUi) {
+      this.hideHandles();
+      return;
+    }
     if (this.activeDrag) return;
     const selection = this.host.getSelection();
     if (!selection || selection.isEmpty()) {
@@ -229,7 +245,7 @@ export class TouchSelectionController {
   }
 
   private updateCopyToolbar(cachedWrapRect?: DOMRect): void {
-    if (this.isHandleMoving) {
+    if (this.suppressSelectionUi || this.isHandleMoving) {
       this.floatingToolbar.classList.remove('visible');
       return;
     }
@@ -367,6 +383,7 @@ export class TouchSelectionController {
   }
 
   private selectAll(): void {
+    this.suppressSelectionUi = false;
     this.suppressMouseUntil = Date.now() + 600;
     this.host.selectAll();
     this.host.focus();
@@ -376,6 +393,7 @@ export class TouchSelectionController {
   private beginHandleDrag(isStart: boolean, event: PointerEvent): void {
     event.preventDefault();
     event.stopPropagation();
+    this.suppressSelectionUi = false;
     this.suppressMouseUntil = 0;
 
     const initialSelection = this.host.getSelection();
@@ -529,6 +547,7 @@ export class TouchSelectionController {
         this.startX = touch.clientX;
         this.startY = touch.clientY;
         clearTimeout(this.pressTimer);
+        this.suppressSelectionUi = false;
         this.isLongPressConfirmed = false;
         this.isUserTouchDragging = false;
         this.touchHasMoved = false;

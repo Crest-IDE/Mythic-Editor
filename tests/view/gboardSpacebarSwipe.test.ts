@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PieceTreeTextBuffer } from '@mythic/core/buffer/PieceTreeTextBuffer';
 import { Position } from '@mythic/core/model/Position';
+import { Selection } from '@mythic/core/model/Selection';
 import { EditorView } from '@mythic/view/EditorView';
 import { setupMockDom, MockElement } from '../helpers/mockDom';
 
@@ -163,5 +164,37 @@ describe('Gboard Spacebar Cursor Swipe & Surrounding TextArea Window', () => {
     expect(buf.getText()).toBe('const hello = 1;');
     expect(editor.getPosition().column).toBe(12);
     expect(ta.value).toBe('const hello = 1;');
+  });
+
+  it('suppresses floating toolbar and selection handles during Gboard Backspace swipe range selection', () => {
+    const env = setupInteractiveTextAreaEnv();
+    const mount = env.createMount();
+    const buf = new PieceTreeTextBuffer('const alpha = 1;', '\n');
+    const editor = new EditorView(mount as unknown as HTMLElement, buf, { languageId: 'typescript' });
+
+    editor.setPosition(new Position(1, 12)); // right after 'alpha'
+    editor.focus();
+
+    const ta = (editor as any).inputController.textArea;
+    vi.advanceTimersByTime(150);
+
+    // Simulate Gboard Backspace drag selecting 'alpha' (offsets 6..11)
+    ta.setSelectionRange(6, 11);
+    env.fireSelectionChange();
+
+    expect(editor.getSelection().isEmpty()).toBe(false);
+    expect(editor.getSelectedText()).toBe('alpha');
+
+    const tsc = editor.touchSelectionController;
+    tsc.updateUiNow();
+    expect(tsc.floatingToolbar.classList.contains('visible')).toBe(false);
+    expect(tsc.startHandle.classList.contains('visible')).toBe(false);
+    expect(tsc.endHandle.classList.contains('visible')).toBe(false);
+
+    // Collapsing selection (e.g. after Backspace release deletes text) resets suppression
+    editor.setPosition(new Position(1, 7));
+    editor.setSelection(new Selection(1, 7, 1, 12));
+    tsc.updateUiNow();
+    expect(tsc.floatingToolbar.classList.contains('visible')).toBe(true);
   });
 });
