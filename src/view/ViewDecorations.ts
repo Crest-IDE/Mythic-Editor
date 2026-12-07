@@ -20,7 +20,8 @@ export interface IViewDecorationMapper {
   getViewLinesForModelLine(modelLineNumber: number): { startViewLine: number; endViewLine: number };
   convertModelPositionToViewPosition(
     modelLineNumber: number,
-    column: number
+    column: number,
+    affinity?: 'left' | 'right'
   ): { viewLineNumber: number; viewColumn: number };
   getViewLineContent(viewLineNumber: number): string;
 }
@@ -108,10 +109,10 @@ export class ViewDecorations {
           const endCol = Math.max(startCol + 1, Number(item.endColumn ?? startCol + 1));
 
           const startView = mapper
-            ? mapper.convertModelPositionToViewPosition(line, startCol)
+            ? mapper.convertModelPositionToViewPosition(line, startCol, 'right')
             : { viewLineNumber: line, viewColumn: startCol };
           const endView = mapper
-            ? mapper.convertModelPositionToViewPosition(line, endCol)
+            ? mapper.convertModelPositionToViewPosition(line, endCol, 'left')
             : { viewLineNumber: line, viewColumn: endCol };
 
           for (let vl = startView.viewLineNumber; vl <= endView.viewLineNumber; vl++) {
@@ -119,6 +120,9 @@ export class ViewDecorations {
             const segStartCol = vl === startView.viewLineNumber ? startView.viewColumn : 1;
             const segEndCol =
               vl === endView.viewLineNumber ? endView.viewColumn : viewContent.length + 1;
+            if (vl > startView.viewLineNumber && vl === endView.viewLineNumber && segEndCol <= segStartCol) {
+              continue;
+            }
             const left = this.viewport.getColumnLeft(segStartCol, viewContent);
             const right = this.viewport.getColumnLeft(Math.max(segStartCol + 1, segEndCol), viewContent);
 

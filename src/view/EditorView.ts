@@ -369,24 +369,19 @@ export class EditorView implements IEditorTouchHost {
   }
 
   /**
-   * Applies atomic range edits bottom-up so earlier line/column offsets stay valid,
-   * re-renders the view, and notifies `onDidChangeContent`.
+   * Applies atomic range edits transactionally with undo/redo history,
+   * syntax/wrap refresh, re-render, and `onDidChangeContent` notification.
    */
   applyEdits(edits: IEditorEdit[]): boolean {
     if (!Array.isArray(edits) || edits.length === 0) return false;
-    const sorted = [...edits].sort((a, b) => {
-      if (b.range.startLineNumber !== a.range.startLineNumber) {
-        return b.range.startLineNumber - a.range.startLineNumber;
-      }
-      return b.range.startColumn - a.range.startColumn;
-    });
-    for (const edit of sorted) {
+    const txEdits: ITransactionalEditItem[] = edits.map(edit => {
       const r = edit.range;
-      const range = new Range(r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn);
-      this.buffer.applyEdit(range, edit.text ?? '');
-    }
-    this.render();
-    this.options.onDidChangeContent?.(this.buffer);
+      return {
+        range: new Range(r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn),
+        text: edit.text ?? ''
+      };
+    });
+    this.applyTransactionalEdit(txEdits, undefined, true, true);
     return true;
   }
 
@@ -575,12 +570,14 @@ export class EditorView implements IEditorTouchHost {
 
   private applyTransactionalEdit(
     edits: ITransactionalEditItem[],
-    finalSelection: Selection,
+    finalSelection: Selection | undefined,
     undoStopBefore: boolean,
     undoStopAfter: boolean
   ): number[] {
     if (edits.length === 0) {
-      this.setSelection(finalSelection);
+      if (finalSelection) {
+        this.setSelection(finalSelection);
+      }
       return [];
     }
 
@@ -610,7 +607,10 @@ export class EditorView implements IEditorTouchHost {
     let offsetDelta = 0;
     const appliedStartOffsets: number[] = [];
     const treeEdits: ITreeSitterEdit[] = [];
+    const pendingChanges: TextChange[] = [];
     let minChangedLine = Number.MAX_SAFE_INTEGER;
+    let maxNewEndLine = 1;
+    let lastEndOffset = 0;
 
     for (const snap of snapshots) {
       const startOffset = snap.origStart + offsetDelta;
@@ -629,6 +629,8 @@ export class EditorView implements IEditorTouchHost {
       const insertedLen = this.buffer.getLength() - beforeLen + snap.oldText.length;
       const newEndOffset = startOffset + insertedLen;
       const newEndPos = this.buffer.getPositionAt(newEndOffset);
+      maxNewEndLine = Math.max(maxNewEndLine, newEndPos.lineNumber);
+      lastEndOffset = newEndOffset;
 
       treeEdits.push({
         startIndex: startOffset,
@@ -639,24 +641,30 @@ export class EditorView implements IEditorTouchHost {
         newEndPosition: { row: newEndPos.lineNumber - 1, column: newEndPos.column - 1 }
       });
 
-      this.editStack.pushEdit(
-        beforeSelection,
-        finalSelection,
-        new TextChange(startOffset, snap.oldText, startOffset, snap.newText)
-      );
+      pendingChanges.push(new TextChange(startOffset, snap.oldText, startOffset, snap.newText));
       appliedStartOffsets.push(startOffset);
       offsetDelta += insertedLen - snap.oldText.length;
+    }
+
+    const resolvedSelection = finalSelection ?? (() => {
+      const endPos = this.buffer.getPositionAt(lastEndOffset);
+      return new Selection(endPos.lineNumber, endPos.column, endPos.lineNumber, endPos.column);
+    })();
+
+    for (const change of pendingChanges) {
+      this.editStack.pushEdit(beforeSelection, resolvedSelection, change);
     }
 
     if (undoStopAfter) {
       this.editStack.pushStackElement();
     }
 
-    this.applySelectionState(finalSelection);
+    this.applySelectionState(resolvedSelection);
     const endModelLineAfter = Math.max(
       minChangedLine === Number.MAX_SAFE_INTEGER ? 1 : minChangedLine,
-      finalSelection.positionLineNumber,
-      finalSelection.selectionStartLineNumber
+      maxNewEndLine,
+      resolvedSelection.positionLineNumber,
+      resolvedSelection.selectionStartLineNumber
     );
     this.refreshLines({
       startModelLine: minChangedLine === Number.MAX_SAFE_INTEGER ? 1 : minChangedLine,
@@ -2151,16 +2159,20 @@ export class EditorView implements IEditorTouchHost {
         if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
           return { startViewLine: modelLineNumber, endViewLine: modelLineNumber };
         }
-        const idx = modelLineNumber - 1;
-        const startViewLine = this.prefixSumComputer.getViewLineNumber(idx, 0) + 1;
+        const idx = Math.max(0, Math.min(modelLineNumber - 1, this.prefixSumComputer.getCount() - 1));
+        const startViewLine = this.prefixSumComputer.getViewLineNumber(modelLineNumber, 0);
         const count =
           this.prefixSumComputer.getPrefixSum(idx) -
           (idx > 0 ? this.prefixSumComputer.getPrefixSum(idx - 1) : 0);
         const endViewLine = startViewLine + Math.max(0, count - 1);
         return { startViewLine, endViewLine };
       },
-      convertModelPositionToViewPosition: (modelLineNumber: number, column: number) => {
-        const vp = this.convertModelPositionToViewPosition(new Position(modelLineNumber, column));
+      convertModelPositionToViewPosition: (
+        modelLineNumber: number,
+        column: number,
+        affinity: 'left' | 'right' = 'right'
+      ) => {
+        const vp = this.convertModelPositionToViewPosition(new Position(modelLineNumber, column), affinity);
         return { viewLineNumber: vp.lineNumber, viewColumn: vp.column };
       },
       getViewLineContent: (viewLineNumber: number) => this.getViewLineContent(viewLineNumber)
@@ -2235,6 +2247,7 @@ export class EditorView implements IEditorTouchHost {
       if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
         return;
       }
+      e.preventDefault?.();
       this.isPointerDown = true;
       this.didDragPointer = false;
       const pos = getPosFromEvent(e.clientX, e.clientY);
@@ -2267,6 +2280,7 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.addEventListener('click', (e: MouseEvent) => {
       if (this.didDragPointer) {
         this.didDragPointer = false;
+        this.inputController.focus();
         return;
       }
       const target = e.target as HTMLElement;
@@ -2570,6 +2584,12 @@ export class EditorView implements IEditorTouchHost {
         ? { startModelLine: prevSingleLine, prevLineCount, endModelLineAfter: prevSingleLine }
         : undefined
     );
+    if (this.foldingModel.expandLines([beforeSelection.positionLineNumber])) {
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.indentGuides.flush();
+    }
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -2597,6 +2617,12 @@ export class EditorView implements IEditorTouchHost {
         ? { startModelLine: prevSingleLine, prevLineCount, endModelLineAfter: prevSingleLine }
         : undefined
     );
+    if (this.foldingModel.expandLines([afterSelection.positionLineNumber])) {
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.indentGuides.flush();
+    }
     this.updateCanvasHeight();
     this.render();
     this.options.onDidChangeContent?.(this.buffer);
@@ -2992,8 +3018,10 @@ export class EditorView implements IEditorTouchHost {
     const beforeInsertLen = this.buffer.getLength();
     this.buffer.insert(editOffset, enterResult.textToInsert);
     const insertedLen = this.buffer.getLength() - beforeInsertLen;
+    let insertEndLine = editStartPos.lineNumber;
     if (insertedLen > 0) {
       const insertEndPos = this.buffer.getPositionAt(editOffset + insertedLen);
+      insertEndLine = insertEndPos.lineNumber;
       treeEdits.push({
         startIndex: editOffset,
         oldEndIndex: editOffset,
@@ -3017,9 +3045,17 @@ export class EditorView implements IEditorTouchHost {
     );
     this.editStack.pushStackElement();
 
-    this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter: newPos.lineNumber, treeEdits });
+    this.refreshLines({
+      startModelLine,
+      prevLineCount,
+      endModelLineAfter: Math.max(newPos.lineNumber, insertEndLine),
+      treeEdits
+    });
     if (this.foldingModel.expandLines([newPos.lineNumber])) {
-      this.recomputeWraps();
+      this.applyFoldsToPrefixSum();
+      this.linesCollection.flush();
+      this.gutter.flush();
+      this.indentGuides.flush();
     }
     this.updateCanvasHeight();
     this.render();
