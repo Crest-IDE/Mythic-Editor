@@ -40,6 +40,16 @@
   --mythic-token-constant: #d19a66;
   --mythic-token-constant-builtin: #e5c07b;
   --mythic-token-punctuation: #abb2bf;
+  --mythic-suggest-bg: #252526;
+  --mythic-suggest-border: #454545;
+  --mythic-suggest-fg: #cccccc;
+  --mythic-suggest-selected-bg: #04395e;
+  --mythic-suggest-selected-fg: #ffffff;
+  --mythic-suggest-hover-bg: #2a2d2e;
+  --mythic-suggest-highlight-fg: #2aaaff;
+  --mythic-suggest-focus-highlight-fg: #2aaaff;
+  --mythic-suggest-status-fg: rgba(204, 204, 204, 0.65);
+  --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
   background-color: var(--mythic-editor-bg);
   color: var(--mythic-editor-fg);
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -516,17 +526,6 @@
 
 /* VS Code-faithful Suggest / Completion Widget & Details Overlay */
 .mythic-suggest-widget {
-  --mythic-suggest-bg: #252526;
-  --mythic-suggest-border: #454545;
-  --mythic-suggest-fg: #cccccc;
-  --mythic-suggest-selected-bg: #04395e;
-  --mythic-suggest-selected-fg: #ffffff;
-  --mythic-suggest-hover-bg: #2a2d2e;
-  --mythic-suggest-highlight-fg: #2aaaff;
-  --mythic-suggest-focus-highlight-fg: #2aaaff;
-  --mythic-suggest-status-fg: rgba(204, 204, 204, 0.65);
-  --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
-
   display: none;
   flex-direction: column;
   position: absolute;
@@ -536,11 +535,11 @@
   min-width: 220px;
   max-width: 430px;
   z-index: 2500;
-  border: 1px solid var(--mythic-suggest-border);
+  border: 1px solid var(--mythic-suggest-border, #454545);
   border-radius: 4px;
-  background-color: var(--mythic-suggest-bg);
-  color: var(--mythic-suggest-fg);
-  box-shadow: var(--mythic-suggest-shadow);
+  background-color: var(--mythic-suggest-bg, #252526);
+  color: var(--mythic-suggest-fg, #cccccc);
+  box-shadow: var(--mythic-suggest-shadow, 0 2px 8px rgba(0, 0, 0, 0.36));
   font-family: var(--mythic-suggest-font-family, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace);
   font-size: var(--mythic-suggest-font-size, 13px);
   overflow: hidden;
@@ -697,20 +696,20 @@
 .mythic-suggest-icon.codicon-symbol-method,
 .mythic-suggest-icon.codicon-symbol-function,
 .mythic-suggest-icon.codicon-symbol-constructor {
-  color: #b180d7;
+  color: var(--mythic-symbol-method-fg, #b180d7);
 }
 
 .mythic-suggest-icon.codicon-symbol-variable,
 .mythic-suggest-icon.codicon-symbol-field,
 .mythic-suggest-icon.codicon-symbol-interface,
 .mythic-suggest-icon.codicon-symbol-enum-member {
-  color: #75beff;
+  color: var(--mythic-symbol-variable-fg, #75beff);
 }
 
 .mythic-suggest-icon.codicon-symbol-class,
 .mythic-suggest-icon.codicon-symbol-enum,
 .mythic-suggest-icon.codicon-symbol-event {
-  color: #ee9d28;
+  color: var(--mythic-symbol-class-fg, #ee9d28);
 }
 
 .mythic-suggest-icon.codicon-symbol-property,
@@ -915,22 +914,17 @@
 
 /* Floating VS Code Details Overlay */
 .mythic-suggest-details {
-  --mythic-suggest-bg: #252526;
-  --mythic-suggest-border: #454545;
-  --mythic-suggest-fg: #cccccc;
-  --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
-
   display: none;
   flex-direction: column;
   position: absolute;
   top: 0;
   left: 0;
   z-index: 2510;
-  border: 1px solid var(--mythic-suggest-border);
+  border: 1px solid var(--mythic-suggest-border, #454545);
   border-radius: 4px;
-  background-color: var(--mythic-suggest-bg);
-  color: var(--mythic-suggest-fg);
-  box-shadow: var(--mythic-suggest-shadow);
+  background-color: var(--mythic-suggest-bg, #252526);
+  color: var(--mythic-suggest-fg, #cccccc);
+  box-shadow: var(--mythic-suggest-shadow, 0 2px 8px rgba(0, 0, 0, 0.36));
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: var(--mythic-suggest-font-size, 12.5px);
   line-height: 1.45;
