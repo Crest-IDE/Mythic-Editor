@@ -18,5 +18,8 @@ export * from './AutoClosingPairs';
 export * from './TouchSelectionController';
 export * from './ViewSuggestWidget';
 export * from './SuggestController';
+export * from './FindDecorations';
+export * from './FindController';
+export * from './ViewFindWidget';
 export * from './EditorView';
 export * from './DiffEditorView';

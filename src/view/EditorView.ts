@@ -37,6 +37,7 @@ import { CursorColumns } from '../core/model/CursorColumns';
 import { LanguageConfigurationRegistry } from '../core/language/LanguageConfigurationRegistry';
 import { OnEnterSupport } from '../core/language/OnEnterSupport';
 import { TouchSelectionController, IEditorTouchHost } from './TouchSelectionController';
+import { FindController } from './FindController';
 import { FoldingModel } from '../core/language/FoldingModel';
 import { FoldingRegions } from '../core/language/FoldingRanges';
 import { computeRanges } from '../core/language/IndentRangeProvider';
@@ -93,6 +94,7 @@ export class EditorView implements IEditorTouchHost {
   private readonly linesContent: HTMLElement;
   readonly touchSelectionController: TouchSelectionController;
   readonly suggestController: SuggestController;
+  readonly findController: FindController;
 
   buffer: ITextBuffer;
   private viewport: Viewport;
@@ -231,7 +233,8 @@ export class EditorView implements IEditorTouchHost {
       onEnter: () => this.handleEnter(),
       onTab: () => this.handleType('    '),
       onArrow: (dir, shift) => this.handleArrow(dir, shift),
-      onBeforeKeyDown: (e) => this.suggestController.handleKeyDown(e),
+      onBeforeKeyDown: (e) =>
+        this.suggestController.handleKeyDown(e) || this.handleFindKeyDown(e),
       onCompositionStart: () => this.suggestController.onDidCompositionStart(),
       onCompositionEnd: () => this.suggestController.onDidCompositionEnd(),
       onSelectionOffsetChange: (startOff, endOff) => this.handleInputSelectionOffsetChange(startOff, endOff),
@@ -288,6 +291,38 @@ export class EditorView implements IEditorTouchHost {
         setSelection: (sel) => this.setSelection(sel),
         applyTransactionalEdit: (edits, finalSelection, undoStopBefore, undoStopAfter) =>
           this.applyTransactionalEdit(edits, finalSelection, undoStopBefore, undoStopAfter)
+      },
+      this.rootElement
+    );
+
+    this.findController = new FindController(
+      {
+        getBuffer: () => this.buffer,
+        getSelection: () => this.selection,
+        setSelection: (sel) => this.setSelection(sel),
+        revealRangeInCenter: (range) =>
+          this.revealLine(range.startLineNumber, range.startColumn, true, true),
+        getWordAtPosition: (pos) =>
+          this.getWordAtPosition(new Position(pos.lineNumber, pos.column)),
+        applyTransactionalEdit: (edits, finalSelection, undoStopBefore, undoStopAfter) => {
+          this.applyTransactionalEdit(
+            edits.map((e) => ({
+              range: new Range(
+                e.range.startLineNumber,
+                e.range.startColumn,
+                e.range.endLineNumber,
+                e.range.endColumn
+              ),
+              text: e.text
+            })),
+            finalSelection,
+            undoStopBefore ?? true,
+            undoStopAfter ?? true
+          );
+        },
+        getDecorations: () => this.viewDecorations,
+        requestRender: () => this.render(),
+        focusEditor: () => this.focus()
       },
       this.rootElement
     );
@@ -420,6 +455,9 @@ export class EditorView implements IEditorTouchHost {
     this.editStack.clear();
     this.foldingModel.clear();
     this.suggestController.onDidBufferChange();
+    if (this.findController?.isVisible()) {
+      this.findController.research(false);
+    }
     const provider = this.linesCollection.getTokensProvider();
     if (provider && 'update' in provider && typeof (provider as any).update === 'function') {
       (provider as any).update(this.buffer);
@@ -679,6 +717,7 @@ export class EditorView implements IEditorTouchHost {
     });
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
 
     return appliedStartOffsets;
@@ -780,6 +819,7 @@ export class EditorView implements IEditorTouchHost {
     }
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
   }
@@ -1886,6 +1926,65 @@ export class EditorView implements IEditorTouchHost {
     this.updateIndentGuides(visible.startLineNumber, visible.endLineNumber);
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
+    this.findController?.onDidChangeCursorPosition(pos);
+  }
+
+  openFind(): void {
+    this.findController.start();
+  }
+
+  openReplace(): void {
+    this.findController.startReplace();
+  }
+
+  findNext(): boolean {
+    return this.findController.moveToNextMatch();
+  }
+
+  findPrevious(): boolean {
+    return this.findController.moveToPrevMatch();
+  }
+
+  closeFind(): void {
+    this.findController.closeFindWidget();
+  }
+
+  private handleFindKeyDown(e: KeyboardEvent): boolean {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        this.findController.start();
+        return true;
+      }
+      if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        this.findController.startReplace();
+        return true;
+      }
+      if (e.key === 'F3') {
+        e.preventDefault();
+        this.findController.nextSelectionMatch(!e.shiftKey);
+        return true;
+      }
+    }
+
+    if (e.key === 'F3') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        this.findController.moveToPrevMatch();
+      } else {
+        this.findController.moveToNextMatch();
+      }
+      return true;
+    }
+
+    if (e.key === 'Escape' && this.findController.isVisible()) {
+      e.preventDefault();
+      this.findController.closeFindWidget();
+      return true;
+    }
+
+    return false;
   }
 
   typeText(text: string): void {
@@ -1983,7 +2082,12 @@ export class EditorView implements IEditorTouchHost {
     }
   }
 
-  revealLine(lineNumber: number, column: number = 1, center: boolean = true): void {
+  revealLine(
+    lineNumber: number,
+    column: number = 1,
+    center: boolean = true,
+    preserveSelection: boolean = false
+  ): void {
     const totalLines = this.buffer.getLineCount();
     const clampedLine = Math.max(1, Math.min(lineNumber, totalLines));
     const lineLen = this.buffer.getLineLength(clampedLine);
@@ -2021,7 +2125,9 @@ export class EditorView implements IEditorTouchHost {
     this.scrollContainer.scrollTop = targetScrollTop;
     this.viewport.scrollTop = targetScrollTop;
 
-    this.setSelection(new Selection(clampedLine, clampedCol, clampedLine, clampedCol));
+    if (!preserveSelection) {
+      this.setSelection(new Selection(clampedLine, clampedCol, clampedLine, clampedCol));
+    }
     this.render();
   }
 
@@ -2703,6 +2809,7 @@ export class EditorView implements IEditorTouchHost {
     }
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
   }
@@ -2736,6 +2843,7 @@ export class EditorView implements IEditorTouchHost {
     }
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     return true;
   }
@@ -2892,6 +3000,7 @@ export class EditorView implements IEditorTouchHost {
     this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     this.suggestController.onDidBufferEdit(editOffset, editOldLen, editNewLen, 'type');
     this.suggestController.onDidType(text);
@@ -3003,6 +3112,7 @@ export class EditorView implements IEditorTouchHost {
     this.refreshLines({ startModelLine, prevLineCount, endModelLineAfter, treeEdits: treeEdit });
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     this.suggestController.onDidBufferEdit(editOffset, editOldLen, 0, 'deleteLeft');
   }
@@ -3055,6 +3165,7 @@ export class EditorView implements IEditorTouchHost {
     });
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     this.suggestController.onDidBufferEdit(offset, deleteCount, 0, 'other');
   }
@@ -3170,6 +3281,7 @@ export class EditorView implements IEditorTouchHost {
     }
     this.updateCanvasHeight();
     this.render();
+    this.findController?.onDidChangeBufferContent();
     this.options.onDidChangeContent?.(this.buffer);
     this.suggestController.onDidBufferEdit(editOffset, totalDeleteCount, insertedLen, 'other');
   }

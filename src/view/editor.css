@@ -1133,3 +1133,205 @@
 .mythic-diff-editor.side-by-side .mythic-diff-original {
   border-right: 2px solid var(--mythic-diff-divider, rgba(255, 255, 255, 0.14));
 }
+
+
+/* ==========================================================================
+   Find & Replace Widget (VS Code / Monaco Port)
+   ========================================================================== */
+
+.mythic-find-widget {
+  position: absolute;
+  top: 0;
+  right: 16px;
+  z-index: 35;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding: 4px 6px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  background-color: var(--mythic-widget-bg, #252526);
+  color: var(--mythic-widget-fg, #cccccc);
+  border: 1px solid var(--mythic-widget-border, #454545);
+  border-top: none;
+  border-radius: 0 0 4px 4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 19px;
+  transform: translateY(calc(-100% - 10px));
+  transition: transform 160ms linear;
+  pointer-events: none;
+}
+
+.mythic-find-widget.visible {
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.mythic-find-toggle-replace {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.mythic-find-toggle-replace:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.mythic-find-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mythic-find-part,
+.mythic-replace-part {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+}
+
+.mythic-replace-part {
+  display: none;
+}
+
+.mythic-find-widget.replace-toggled .mythic-replace-part {
+  display: flex;
+}
+
+.mythic-find-input-box {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 150px;
+  height: 25px;
+  padding: 0 4px;
+  background-color: var(--mythic-input-bg, #3c3c3c);
+  border: 1px solid var(--mythic-input-border, transparent);
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+.mythic-find-input-box:focus-within {
+  border-color: var(--mythic-focus-border, #007fd4);
+}
+
+.mythic-find-input-box.has-error {
+  border-color: #f48771;
+}
+
+.mythic-find-input {
+  flex: 1;
+  min-width: 60px;
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--mythic-input-fg, #cccccc);
+  font-size: 13px;
+  line-height: 19px;
+  padding: 2px 4px;
+}
+
+.mythic-find-input-options {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.mythic-find-toggle-btn,
+.mythic-find-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mythic-find-toggle-btn:hover,
+.mythic-find-action-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.mythic-find-toggle-btn.active {
+  background-color: rgba(0, 127, 212, 0.32);
+  border-color: var(--mythic-focus-border, #007fd4);
+  color: #ffffff;
+}
+
+.mythic-find-action-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mythic-find-matches-count {
+  min-width: 68px;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--mythic-widget-fg, #cccccc);
+  white-space: nowrap;
+  text-align: left;
+  flex-shrink: 0;
+}
+
+.mythic-find-matches-count.no-results {
+  color: #f48771;
+}
+
+.mythic-find-actions,
+.mythic-replace-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.mythic-find-error {
+  font-size: 11px;
+  color: #f48771;
+  background-color: #5a1d1d;
+  border: 1px solid #be1100;
+  border-radius: 2px;
+  padding: 2px 6px;
+}
+
+@media (pointer: coarse) {
+  .mythic-find-widget {
+    right: 8px;
+    left: 8px;
+    max-width: calc(100% - 16px);
+  }
+
+  .mythic-find-toggle-btn,
+  .mythic-find-action-btn {
+    min-width: 28px;
+    height: 26px;
+  }
+
+  .mythic-find-matches-count {
+    min-width: 54px;
+    font-size: 11px;
+  }
+}
