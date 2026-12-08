@@ -47,6 +47,7 @@ export interface IFindControllerHost {
   getDecorations(): ViewDecorations;
   requestRender(): void;
   focusEditor(): void;
+  setTopPadding?(px: number, adjustScroll?: boolean): void;
 }
 
 export class FindController {
@@ -84,6 +85,10 @@ export class FindController {
 
   isVisible(): boolean {
     return this.state.isRevealed;
+  }
+
+  updateEditorTopPadding(heightPx: number): void {
+    this.host.setTopPadding?.(heightPx, true);
   }
 
   /**

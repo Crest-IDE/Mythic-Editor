@@ -328,7 +328,8 @@ export class EditorView implements IEditorTouchHost {
         },
         getDecorations: () => this.viewDecorations,
         requestRender: () => this.render(),
-        focusEditor: () => this.focus()
+        focusEditor: () => this.focus(),
+        setTopPadding: (px, adjustScroll) => this.setTopPadding(px, adjustScroll)
       },
       this.rootElement
     );
@@ -1770,7 +1771,7 @@ export class EditorView implements IEditorTouchHost {
 
   getScrolledVisiblePosition(pos: Position): { top: number; left: number; height: number } | null {
     const viewPos = this.convertModelPositionToViewPosition(pos);
-    const lineTop = this.viewport.getLineTop(viewPos.lineNumber);
+    const lineTop = this.viewport.topPadding + this.viewport.getLineTop(viewPos.lineNumber);
     const scrolledTop = lineTop - this.viewport.scrollTop;
     const lineHeight = this.viewport.lineHeight;
 
@@ -1953,6 +1954,29 @@ export class EditorView implements IEditorTouchHost {
 
   closeFind(): void {
     this.findController.closeFindWidget();
+  }
+
+  setTopPadding(px: number, adjustScroll: boolean = true): void {
+    const next = Math.max(0, Math.round(px));
+    const prev = this.viewport.topPadding;
+    const delta = next - prev;
+    if (delta === 0) return;
+
+    this.viewport.topPadding = next;
+    this.canvas.style.boxSizing = 'border-box';
+    this.canvas.style.paddingTop = next > 0 ? `${next}px` : '';
+    this.linesContent.style.top = next > 0 ? `${next}px` : '0';
+    this.updateCanvasHeight();
+
+    if (adjustScroll) {
+      const currentScroll = this.scrollContainer.scrollTop || this.viewport.scrollTop || 0;
+      if (currentScroll > 0) {
+        const nextScroll = Math.max(0, currentScroll + delta);
+        this.scrollContainer.scrollTop = nextScroll;
+        this.viewport.scrollTop = nextScroll;
+      }
+    }
+    this.render();
   }
 
   private handleFindKeyDown(e: KeyboardEvent): boolean {
@@ -2282,7 +2306,7 @@ export class EditorView implements IEditorTouchHost {
 
   private updateCanvasHeight(): void {
     const totalViewLines = this.getTotalViewLines();
-    const totalHeight = this.viewport.getTotalHeight(totalViewLines);
+    const totalHeight = this.viewport.getTotalHeight(totalViewLines) + this.viewport.topPadding;
     this.canvas.style.minHeight = '100%';
     this.canvas.style.height = `${totalHeight}px`;
 

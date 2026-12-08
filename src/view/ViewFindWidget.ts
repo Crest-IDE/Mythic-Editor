@@ -396,6 +396,20 @@ export class ViewFindWidget {
       this.errorEl.textContent = '';
       this.errorEl.style.display = 'none';
     }
+    this.updateHostTopPadding();
+  }
+
+  getWidgetHeight(): number {
+    if (!this.state.isRevealed) return 0;
+    const measured = this.element.offsetHeight;
+    if (measured > 0) return measured;
+    const base = this.state.isReplaceRevealed ? 68 : 38;
+    const hasError = this.errorEl.style.display === 'block';
+    return hasError ? base + 22 : base;
+  }
+
+  private updateHostTopPadding(): void {
+    this.controller.updateEditorTopPadding(this.getWidgetHeight());
   }
 
   private setClass(el: HTMLElement, token: string, enabled: boolean): void {
@@ -410,6 +424,7 @@ export class ViewFindWidget {
     if (e.isRevealed) {
       this.setClass(this.element, 'visible', this.state.isRevealed);
       this.element.setAttribute('aria-hidden', this.state.isRevealed ? 'false' : 'true');
+      this.updateHostTopPadding();
     }
     if (e.isReplaceRevealed) {
       this.setClass(this.element, 'replace-toggled', this.state.isReplaceRevealed);
@@ -418,6 +433,7 @@ export class ViewFindWidget {
         'aria-expanded',
         this.state.isReplaceRevealed ? 'true' : 'false'
       );
+      this.updateHostTopPadding();
     }
     if (e.searchString && this.findInput.value !== this.state.searchString) {
       this.findInput.value = this.state.searchString;
@@ -503,6 +519,7 @@ export class ViewFindWidget {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.controller.updateEditorTopPadding(0);
     this.unsubscribeState();
     this.element.remove();
   }

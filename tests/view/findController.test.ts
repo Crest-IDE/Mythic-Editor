@@ -112,4 +112,32 @@ describe('EditorView Find & Replace Integration', () => {
     const findInputWrap = (findPart as unknown as { childNodes: HTMLElement[] } | undefined)?.childNodes[0];
     expect(findInputWrap?.classList.contains('has-error')).toBe(true);
   });
+
+  it('adds top space for Find widget and preserves scrollTop when already scrolled', () => {
+    const lines = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n');
+    const buffer = new PieceTreeTextBuffer(lines, '\n');
+    const editor = new EditorView(mount, buffer);
+
+    // Case 1: At top (scrollTop === 0), editor shifts down to make space
+    editor.openFind();
+    expect(editor.scrollContainer.scrollTop).toBe(0);
+    expect(editor.getScrolledVisiblePosition({ lineNumber: 1, column: 1 } as never)?.top).toBe(38);
+
+    // Toggling Replace increases top padding (38 -> 68)
+    editor.openReplace();
+    expect(editor.getScrolledVisiblePosition({ lineNumber: 1, column: 1 } as never)?.top).toBe(68);
+
+    // Closing resets top padding back to 0
+    editor.closeFind();
+    expect(editor.getScrolledVisiblePosition({ lineNumber: 1, column: 1 } as never)?.top).toBe(0);
+
+    // Case 2: Already scrolled (scrollTop === 200), opening Find (with Replace still toggled: 68px) compensates scrollTop
+    editor.scrollContainer.scrollTop = 200;
+    editor.openFind();
+    expect(editor.scrollContainer.scrollTop).toBe(268);
+
+    // Closing Find restores scrollTop back to 200
+    editor.closeFind();
+    expect(editor.scrollContainer.scrollTop).toBe(200);
+  });
 });

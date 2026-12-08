@@ -15,6 +15,7 @@ export interface IVisibleLinesRange {
 export class Viewport {
   scrollTop: number = 0;
   scrollLeft: number = 0;
+  topPadding: number = 0;
   viewportWidth: number = 800;
   viewportHeight: number = 600;
   lineHeight: number = 21;
@@ -83,8 +84,10 @@ export class Viewport {
       return { startLineNumber: 1, endLineNumber: 1 };
     }
 
-    const firstVisible = Math.floor(this.scrollTop / this.lineHeight) + 1;
-    const lastVisible = Math.ceil((this.scrollTop + this.viewportHeight) / this.lineHeight);
+    const effectiveTop = Math.max(0, this.scrollTop - this.topPadding);
+    const effectiveBottom = Math.max(0, this.scrollTop + this.viewportHeight - this.topPadding);
+    const firstVisible = Math.floor(effectiveTop / this.lineHeight) + 1;
+    const lastVisible = Math.ceil(effectiveBottom / this.lineHeight);
 
     const rawStart = Math.max(1, firstVisible - this.overscanLines);
     const rawEnd = Math.min(totalLineCount, lastVisible + this.overscanLines);
