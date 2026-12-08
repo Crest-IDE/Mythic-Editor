@@ -288,7 +288,10 @@ export class EditorView implements IEditorTouchHost {
           tabSize: this.tabSize,
           insertSpaces: true
         }),
-        setSelection: (sel) => this.setSelection(sel),
+        setSelection: (sel) => {
+          this.touchSelectionController?.setSuppressSelectionUi(true);
+          this.setSelection(sel);
+        },
         applyTransactionalEdit: (edits, finalSelection, undoStopBefore, undoStopAfter) =>
           this.applyTransactionalEdit(edits, finalSelection, undoStopBefore, undoStopAfter)
       },
@@ -299,7 +302,10 @@ export class EditorView implements IEditorTouchHost {
       {
         getBuffer: () => this.buffer,
         getSelection: () => this.selection,
-        setSelection: (sel) => this.setSelection(sel),
+        setSelection: (sel) => {
+          this.touchSelectionController?.setSuppressSelectionUi(true);
+          this.setSelection(sel);
+        },
         revealRangeInCenter: (range) =>
           this.revealLine(range.startLineNumber, range.startColumn, true, true),
         getWordAtPosition: (pos) =>

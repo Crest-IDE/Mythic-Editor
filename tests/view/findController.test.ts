@@ -27,6 +27,7 @@ describe('EditorView Find & Replace Integration', () => {
     expect(editor.findNext()).toBe(true);
     expect(editor.findController.state.matchesPosition).toBe(2);
     expect(editor.getSelection().startLineNumber).toBe(2);
+    expect((editor.touchSelectionController as unknown as { suppressSelectionUi: boolean }).suppressSelectionUi).toBe(true);
 
     expect(editor.findNext()).toBe(true);
     expect(editor.findController.state.matchesPosition).toBe(3);
