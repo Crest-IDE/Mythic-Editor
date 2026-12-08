@@ -169,7 +169,8 @@ export class TouchSelectionController {
     return !!(
       (target as HTMLElement).closest('.selection-handle') ||
       (target as HTMLElement).closest('.mythic-floating-toolbar') ||
-      (target as HTMLElement).closest('#floating-toolbar')
+      (target as HTMLElement).closest('#floating-toolbar') ||
+      (target as HTMLElement).closest('.mythic-find-widget')
     );
   }
 

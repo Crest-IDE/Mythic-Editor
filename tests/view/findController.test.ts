@@ -140,4 +140,43 @@ describe('EditorView Find & Replace Integration', () => {
     editor.closeFind();
     expect(editor.scrollContainer.scrollTop).toBe(200);
   });
+
+  it('does not steal focus back to editor when clicking inside Find widget after editing', () => {
+    const buffer = new PieceTreeTextBuffer('hello world', '\n');
+    const editor = new EditorView(mount, buffer);
+
+    editor.openFind();
+    editor.focus();
+
+    let editorFocusCalls = 0;
+    const inputCtrl = (editor as unknown as { inputController: { focus: () => void } }).inputController;
+    const origFocus = inputCtrl.focus.bind(inputCtrl);
+    inputCtrl.focus = () => {
+      editorFocusCalls++;
+      origFocus();
+    };
+
+    const widgetEl = editor.findController.getWidget()!.element as unknown as {
+      dispatchEvent: (ev: unknown) => void;
+    };
+    const rowsWrap = (widgetEl as unknown as { childNodes: unknown[] }).childNodes[1] as unknown;
+    const findPart = (rowsWrap as { childNodes: unknown[] }).childNodes[0] as unknown;
+    const findInputWrap = (findPart as { childNodes: unknown[] }).childNodes[0] as unknown;
+    const findInput = (findInputWrap as { childNodes: unknown[] }).childNodes[0] as unknown as {
+      closest?: (sel: string) => unknown;
+      dispatchEvent: (ev: { type: string; target?: unknown; button?: number; stopPropagation?: () => void; preventDefault?: () => void }) => void;
+    };
+    findInput.closest = (sel: string) => (sel.includes('.mythic-find-widget') ? widgetEl : null);
+
+    // Simulate click bubbling on rootElement if not stopped, and on widget
+    const clickEv = {
+      type: 'click',
+      target: findInput,
+      button: 0,
+      stopPropagation: () => {},
+      preventDefault: () => {}
+    };
+    (editor.rootElement as unknown as { dispatchEvent: (ev: unknown) => void }).dispatchEvent(clickEv);
+    expect(editorFocusCalls).toBe(0);
+  });
 });

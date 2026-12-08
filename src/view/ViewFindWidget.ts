@@ -252,11 +252,17 @@ export class ViewFindWidget {
   }
 
   private bindInputEvents(): void {
-    // Prevent pointer/mouse events inside widget from stealing/moving editor cursor
+    // Prevent pointer/mouse/click events inside widget from stealing focus back to editor
     this.element.addEventListener('mousedown', (e) => {
       e.stopPropagation();
     });
+    this.element.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
     this.element.addEventListener('touchstart', (e) => {
+      e.stopPropagation();
+    }, { passive: true });
+    this.element.addEventListener('touchend', (e) => {
       e.stopPropagation();
     }, { passive: true });
 

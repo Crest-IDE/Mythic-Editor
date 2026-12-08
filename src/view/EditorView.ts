@@ -2491,7 +2491,7 @@ export class EditorView implements IEditorTouchHost {
     this.rootElement.addEventListener('mousedown', (e: MouseEvent) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details, .mythic-find-widget')) {
         return;
       }
       e.preventDefault?.();
@@ -2531,7 +2531,7 @@ export class EditorView implements IEditorTouchHost {
         return;
       }
       const target = e.target as HTMLElement;
-      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details')) {
+      if (target?.closest?.('.selection-handle, .mythic-floating-toolbar, #floating-toolbar, .mythic-fold-control, .mythic-suggest-widget, .mythic-suggest-details, .mythic-find-widget')) {
         return;
       }
       if (target?.closest?.('.mythic-inline-folded')) {
