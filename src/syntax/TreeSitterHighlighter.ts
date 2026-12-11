@@ -170,6 +170,7 @@ export interface ISyntaxCapture {
 
 class SyntaxNodeFacade implements ISyntaxNode {
   readonly #raw: Parser.SyntaxNode;
+  readonly #tree: Parser.Tree;
   readonly #generation: number;
   readonly #isValid: () => boolean;
   readonly #startPosition: Readonly<Parser.Point>;
@@ -177,8 +178,9 @@ class SyntaxNodeFacade implements ISyntaxNode {
   #children: readonly ISyntaxNode[] | null = null;
   #namedChildren: readonly ISyntaxNode[] | null = null;
 
-  constructor(raw: Parser.SyntaxNode, generation: number, isValid: () => boolean) {
+  constructor(raw: Parser.SyntaxNode, tree: Parser.Tree, generation: number, isValid: () => boolean) {
     this.#raw = raw;
+    this.#tree = tree;
     this.#generation = generation;
     this.#isValid = isValid;
     this.#startPosition = Object.freeze({ row: raw.startPosition.row, column: raw.startPosition.column });
@@ -196,7 +198,7 @@ class SyntaxNodeFacade implements ISyntaxNode {
   }
 
   private wrap(raw: Parser.SyntaxNode | null): ISyntaxNode | null {
-    return raw ? new SyntaxNodeFacade(raw, this.#generation, this.#isValid) : null;
+    return raw ? new SyntaxNodeFacade(raw, this.#tree, this.#generation, this.#isValid) : null;
   }
 
   get type(): string {
@@ -337,8 +339,9 @@ class SyntaxNodeFacade implements ISyntaxNode {
 
   equals(other: ISyntaxNode): boolean {
     if (!(other instanceof SyntaxNodeFacade)) return false;
-    if (this.#generation !== other.#generation) return false;
-    if (!this.#isValid() || !other.#isValid()) return false;
+    this.assertValid();
+    other.assertValid();
+    if (this.#tree !== other.#tree || this.#generation !== other.#generation) return false;
     return this.#raw.id === other.#raw.id;
   }
 }
@@ -357,9 +360,14 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   // language -> queryName -> query. The default queryName is 'highlights',
   // which preserves the pre-existing single-query loading behaviour.
   private static loadedQueries: Map<string, Map<string, Parser.Query>> = new Map();
+  // Original (pre-shadow) deleters for registry-owned queries, used only for
+  // internal disposal on replacement; unreachable by external callers.
+  private static queryDisposers: WeakMap<Parser.Query, () => void> = new WeakMap();
+  private static queryLoadPromises: Map<string, Promise<Parser.Query | null>> = new Map();
   private static languageLoadPromises: Map<string, Promise<Parser.Language | null>> = new Map();
   private static readonly PARSE_CHUNK_SIZE = 32768;
   private static readonly QUERY_OVERSCAN_LINES = 32;
+  private static readonly CAPTURE_CACHE_MAX_ENTRIES = 32;
   private static readonly ASYNC_PARSE_THRESHOLD_BYTES = 128 * 1024;
   private static readonly PREFIX_PARSE_LINES = 200;
   private static readonly PREFIX_PARSE_MAX_BYTES = 24 * 1024;
@@ -373,6 +381,9 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private parser: Parser | null = null;
   private tree: Parser.Tree | null = null;
   private astGeneration = 0;
+  private captureCache: Map<string, { readonly query: Parser.Query; readonly result: readonly ISyntaxCapture[] }> = new Map();
+  private captureCacheTree: Parser.Tree | null = null;
+  private captureCacheGeneration = -1;
   private buffer: ITextBuffer | null = null;
   private lineTokensMap: Map<number, ILineToken[]> = new Map();
   private tokenizedLines: Set<number> = new Set();
@@ -483,6 +494,9 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
   /**
    * Load and register an SCM query (e.g. highlights.scm) for a loaded language.
+   * The returned query is owned by the registry: it is shared with every
+   * highlighter instance, so callers must not call `delete()` on it (doing
+   * so throws) — the registry disposes it only when it is replaced.
    */
   static async loadQuery(
     name: string,
@@ -497,40 +511,62 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       return existing;
     }
 
-    try {
-      let scmText = '';
-      const defaultQueryPath = () => {
-        const fileName = queryName === 'highlights'
-          ? `queries/${name}.scm`
-          : `queries/${name}/${queryName}.scm`;
-        if (typeof window !== 'undefined' || typeof document !== 'undefined') {
-          return `${getBaseUrl()}${fileName}`;
-        }
-        return `./public/${fileName}`;
-      };
-      const url = scmPathOrUrl || defaultQueryPath();
-      try {
-        scmText = await fetchTextAsset(url);
-      } catch (e) {
-        // Fallback or ignore if query missing
-      }
-
-      if (scmText && scmText.trim().length > 0) {
-        const query = lang.query(scmText);
-        TreeSitterHighlighter.setLoadedQuery(name, queryName, query);
-        return query;
-      }
-    } catch {
-      // If query fails to compile, we gracefully fall back to AST visitor
+    const cacheKey = `${name}|${queryName}|${scmPathOrUrl || ''}`;
+    const pending = TreeSitterHighlighter.queryLoadPromises.get(cacheKey);
+    if (pending) {
+      return pending;
     }
 
-    return null;
+    const loadTask = (async (): Promise<Parser.Query | null> => {
+      try {
+        let scmText = '';
+        const defaultQueryPath = () => {
+          const fileName = queryName === 'highlights'
+            ? `queries/${name}.scm`
+            : `queries/${name}/${queryName}.scm`;
+          if (typeof window !== 'undefined' || typeof document !== 'undefined') {
+            return `${getBaseUrl()}${fileName}`;
+          }
+          return `./public/${fileName}`;
+        };
+        const url = scmPathOrUrl || defaultQueryPath();
+        try {
+          scmText = await fetchTextAsset(url);
+        } catch (e) {
+          // Fallback or ignore if query missing
+        }
+
+        if (scmText && scmText.trim().length > 0) {
+          const query = lang.query(scmText);
+          TreeSitterHighlighter.setLoadedQuery(name, queryName, query);
+          return query;
+        }
+      } catch {
+        // If query fails to compile, we gracefully fall back to AST visitor
+      }
+
+      return null;
+    })();
+
+    TreeSitterHighlighter.queryLoadPromises.set(cacheKey, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      if (TreeSitterHighlighter.queryLoadPromises.get(cacheKey) === loadTask) {
+        TreeSitterHighlighter.queryLoadPromises.delete(cacheKey);
+      }
+    }
   }
 
   /**
    * Directly register an SCM query instance for a language under a query
    * name. The default name is 'highlights', matching the historical
    * single-query behaviour of registerQuery(name, query).
+   *
+   * Ownership transfers to the registry on registration: the query is
+   * shared by all highlighter instances, so the caller must not call
+   * `delete()` on it afterwards (doing so throws). The registry disposes
+   * the query itself when it is replaced and no longer referenced.
    */
   static registerQuery(name: string, query: Parser.Query, queryName: string = 'highlights'): void {
     TreeSitterHighlighter.setLoadedQuery(name, queryName, query);
@@ -545,12 +581,61 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   }
 
   private static setLoadedQuery(language: string, queryName: string, query: Parser.Query): void {
+    TreeSitterHighlighter.ownQuery(query);
     let byName = TreeSitterHighlighter.loadedQueries.get(language);
     if (!byName) {
       byName = new Map<string, Parser.Query>();
       TreeSitterHighlighter.loadedQueries.set(language, byName);
     }
+    const displaced = byName.get(queryName);
     byName.set(queryName, query);
+    if (displaced && displaced !== query && !TreeSitterHighlighter.isQueryStillRegistered(displaced)) {
+      TreeSitterHighlighter.disposeOwnedQuery(displaced);
+    }
+  }
+
+  private static isQueryStillRegistered(query: Parser.Query): boolean {
+    for (const byName of TreeSitterHighlighter.loadedQueries.values()) {
+      for (const registered of byName.values()) {
+        if (registered === query) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Take registry ownership of a query: stash its original deleter for
+   * internal disposal only, then shadow `delete()` with a throwing stub so
+   * external holders cannot free a query other instances still execute.
+   * Internal disposal bypasses the stub via the stashed bound deleter.
+   */
+  private static ownQuery(query: Parser.Query): void {
+    if (TreeSitterHighlighter.queryDisposers.has(query)) return;
+    try {
+      TreeSitterHighlighter.queryDisposers.set(query, query.delete.bind(query) as () => void);
+      Object.defineProperty(query, 'delete', {
+        configurable: false,
+        writable: false,
+        value: () => {
+          throw new Error(
+            'Tree-sitter query is registry-owned and must not be deleted by callers.'
+          );
+        }
+      });
+    } catch {
+      // Non-extensible query objects cannot be shadowed; their stashed
+      // deleter (if stored) still serves internal disposal on replacement.
+    }
+  }
+
+  private static disposeOwnedQuery(query: Parser.Query): void {
+    const dispose = TreeSitterHighlighter.queryDisposers.get(query);
+    if (dispose) {
+      TreeSitterHighlighter.queryDisposers.delete(query);
+      try { dispose(); } catch (_) {}
+      return;
+    }
+    try { query.delete(); } catch (_) {}
   }
 
   /**
@@ -711,6 +796,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     const tree = this.tree;
     return new SyntaxNodeFacade(
       raw,
+      tree!,
       generation,
       () => this.astGeneration === generation && this.tree === tree
     );
@@ -768,13 +854,40 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       const endPoint: Parser.Point = range?.end
         ? positionToPoint(range.end)
         : { row: root.endPosition.row, column: root.endPosition.column };
+
+      // Results are cached per (tree identity + generation, query, range).
+      // Partial (prefix) trees are never cached: their results would be
+      // incomplete once the async full parse installs the real tree, which
+      // also changes identity/generation and would miss this cache anyway.
+      const cacheable = !this.isPartialTree;
+      const cacheKey = `${queryName}|${startPoint.row},${startPoint.column}-${endPoint.row},${endPoint.column}`;
+      if (cacheable) {
+        if (this.captureCacheTree !== this.tree || this.captureCacheGeneration !== this.astGeneration) {
+          this.captureCache.clear();
+          this.captureCacheTree = this.tree;
+          this.captureCacheGeneration = this.astGeneration;
+        }
+        const cached = this.captureCache.get(cacheKey);
+        if (cached && cached.query === query) {
+          return cached.result;
+        }
+      }
+
       const rawCaptures = query.captures(root, startPoint, endPoint);
-      return Object.freeze(
+      const result = Object.freeze(
         rawCaptures.map((capture) => Object.freeze({
           name: capture.name,
           node: this.wrapNode(capture.node)
         }))
       );
+
+      if (cacheable) {
+        if (this.captureCache.size >= TreeSitterHighlighter.CAPTURE_CACHE_MAX_ENTRIES) {
+          this.captureCache.clear();
+        }
+        this.captureCache.set(cacheKey, { query, result });
+      }
+      return result;
     } catch {
       return Object.freeze([]);
     }

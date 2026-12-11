@@ -163,7 +163,7 @@ describe('TreeSitterHighlighter multi-query SyntaxEngine foundation (P0)', () =>
     // Views handed out before the edit must not silently read the old tree.
     expect(() => rootBefore!.text).toThrow(/no longer valid/);
     expect(() => rootBefore!.type).toThrow(/no longer valid/);
-    expect(rootBefore!.equals(highlighter.getRootNode()!)).toBe(false);
+    expect(() => rootBefore!.equals(highlighter.getRootNode()!)).toThrow(/no longer valid/);
 
     const rootAfter = highlighter.getRootNode();
     expect(rootAfter).not.toBeNull();
@@ -174,5 +174,130 @@ describe('TreeSitterHighlighter multi-query SyntaxEngine foundation (P0)', () =>
     expect(() => rootAfter!.text).toThrow(/no longer valid/);
     expect(highlighter.getRootNode()).toBeNull();
     expect(highlighter.captures()).toEqual([]);
+  });
+
+  it('invalidates nested parent/child/sibling facades and separates instances by tree identity', () => {
+    const code = 'const a = 1;\nfunction foo() {\n  return a;\n}';
+    const { highlighter, buffer } = parse(code);
+    const root = highlighter.getRootNode()!;
+    const child = root.namedChildren[0]!;
+    const grandchild = child.namedChildren[0]!;
+    const sibling = root.namedChildren[1]!;
+
+    const insertText = '// inserted comment\n';
+    buffer.insert(13, insertText);
+    highlighter.update(buffer, {
+      startIndex: 13,
+      oldEndIndex: 13,
+      newEndIndex: 13 + insertText.length,
+      startPosition: { row: 1, column: 0 },
+      oldEndPosition: { row: 1, column: 0 },
+      newEndPosition: { row: 2, column: 0 }
+    });
+
+    expect(() => grandchild!.text).toThrow(/no longer valid/);
+    expect(() => grandchild!.parent).toThrow(/no longer valid/);
+    expect(() => child!.children).toThrow(/no longer valid/);
+    expect(() => sibling!.nextSibling).toThrow(/no longer valid/);
+    expect(() => grandchild!.equals(root)).toThrow(/no longer valid/);
+    expect(highlighter.getRootNode()!.text).toContain('// inserted comment');
+
+    // Same source in two highlighters belongs to different trees: never equal.
+    const first = parse(CODE).highlighter.getRootNode()!;
+    const second = parse(CODE).highlighter.getRootNode()!;
+    expect(first.equals(second)).toBe(false);
+    expect(first.equals(first)).toBe(true);
+  });
+
+  it('prevents external deletion of registry-owned queries and disposes replaced queries', async () => {
+    const language = await TreeSitterHighlighter.loadLanguage('javascript');
+    const owned = language!.query('(identifier) @variable');
+    TreeSitterHighlighter.registerQuery('javascript', owned, 'p0-owned');
+
+    expect(() => owned.delete()).toThrow(/registry-owned/);
+
+    const { highlighter } = parse(CODE);
+    const firstCaptures = highlighter.captures('p0-owned');
+    expect(firstCaptures.some((c) => c.node.text === 'answer')).toBe(true);
+
+    const loaded = await TreeSitterHighlighter.loadQuery(
+      'javascript',
+      './public/queries/javascript.scm',
+      'p0-loaded-from-file'
+    );
+    expect(loaded).not.toBeNull();
+    expect(() => loaded!.delete()).toThrow(/registry-owned/);
+    expect(highlighter.captures('p0-loaded-from-file').length).toBeGreaterThan(0);
+
+    const replacement = language!.query('(number) @constant.numeric');
+    TreeSitterHighlighter.registerQuery('javascript', replacement, 'p0-owned');
+    // White-box (web-tree-sitter 0.20 delete() zeroes the WASM handle): the
+    // displaced query was disposed by the registry instead of leaking.
+    expect((owned as unknown as Record<number, unknown>)[0]).toBe(0);
+
+    const secondCaptures = highlighter.captures('p0-owned');
+    expect(secondCaptures).not.toBe(firstCaptures);
+    expect(secondCaptures.map((c) => c.node.text)).toEqual(['42']);
+  });
+
+  it('deduplicates concurrent loadQuery calls for the same query', async () => {
+    const [first, second] = await Promise.all([
+      TreeSitterHighlighter.loadQuery('javascript', './public/queries/javascript.scm', 'p0-concurrent'),
+      TreeSitterHighlighter.loadQuery('javascript', './public/queries/javascript.scm', 'p0-concurrent')
+    ]);
+    expect(first).not.toBeNull();
+    expect(second).toBe(first);
+  });
+
+  it('caches captures per tree, query, and range without exposing mutable results', () => {
+    const { highlighter, buffer } = parse(CODE);
+
+    const first = highlighter.captures('p0-identifiers');
+    expect(highlighter.captures('p0-identifiers')).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(() => (first as unknown as unknown[]).push(first[0])).toThrow();
+
+    const line2Range = { start: { lineNumber: 2, column: 1 }, end: { lineNumber: 2, column: 100 } };
+    const line2 = highlighter.captures('p0-identifiers', line2Range);
+    expect(line2).not.toBe(first);
+    expect(highlighter.captures('p0-identifiers', line2Range)).toBe(line2);
+
+    const insertText = 'const inserted = 1;\n';
+    buffer.insert(0, insertText);
+    highlighter.update(buffer, {
+      startIndex: 0,
+      oldEndIndex: 0,
+      newEndIndex: insertText.length,
+      startPosition: { row: 0, column: 0 },
+      oldEndPosition: { row: 0, column: 0 },
+      newEndPosition: { row: 1, column: 0 }
+    });
+
+    const afterEdit = highlighter.captures('p0-identifiers');
+    expect(afterEdit).not.toBe(first);
+    expect(afterEdit.map((c) => c.node.text)).toContain('inserted');
+    expect(highlighter.captures('p0-identifiers')).toBe(afterEdit);
+  });
+
+  it('does not cache captures from a partial (prefix) tree', async () => {
+    const lines: string[] = [];
+    let length = 0;
+    for (let i = 0; length <= 128 * 1024; i++) {
+      const line = `const v${i} = ${i};`;
+      lines.push(line);
+      length += line.length + 1;
+    }
+
+    const { highlighter } = parse(lines.join('\n'));
+    // Still synchronously after update(): only the prefix tree exists.
+    const partialFirst = highlighter.captures('p0-identifiers');
+    const partialSecond = highlighter.captures('p0-identifiers');
+    expect(partialSecond).not.toBe(partialFirst);
+
+    await highlighter.waitForIdle();
+    const fullFirst = highlighter.captures('p0-identifiers');
+    expect(highlighter.captures('p0-identifiers')).toBe(fullFirst);
+    expect(fullFirst.length).toBeGreaterThan(partialFirst.length);
+    highlighter.dispose();
   });
 });
