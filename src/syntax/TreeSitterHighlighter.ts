@@ -8,6 +8,7 @@
 
 import Parser from 'web-tree-sitter';
 import { ITextBuffer } from '../core/buffer/ITextBuffer';
+import { IPosition } from '../core/model/Position';
 import { Range } from '../core/model/Range';
 import { ILineToken, ILineTokensProvider } from '../view/RenderedLinesCollection';
 
@@ -122,11 +123,240 @@ async function fetchTextAsset(url: string): Promise<string> {
   return await res.text();
 }
 
+/**
+ * Read-only view of a Tree-sitter syntax node.
+ *
+ * Instances are frozen snapshots-by-reference: they expose node data and
+ * navigation only, never the underlying Parser.Tree (whose edit()/delete()
+ * would mutate parser state) and never the Parser.Query objects. A view
+ * becomes invalid as soon as the owning highlighter replaces, edits, or
+ * deletes its tree; accessing it afterwards throws so stale AST data can
+ * never be read silently. Re-query via getRootNode() / nodeAtPoint().
+ */
+export interface ISyntaxNode {
+  readonly type: string;
+  readonly text: string;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly startPosition: Readonly<Parser.Point>;
+  readonly endPosition: Readonly<Parser.Point>;
+  readonly childCount: number;
+  readonly namedChildCount: number;
+  readonly children: readonly ISyntaxNode[];
+  readonly namedChildren: readonly ISyntaxNode[];
+  readonly parent: ISyntaxNode | null;
+  readonly firstChild: ISyntaxNode | null;
+  readonly firstNamedChild: ISyntaxNode | null;
+  readonly lastChild: ISyntaxNode | null;
+  readonly lastNamedChild: ISyntaxNode | null;
+  readonly nextSibling: ISyntaxNode | null;
+  readonly previousSibling: ISyntaxNode | null;
+  readonly nextNamedSibling: ISyntaxNode | null;
+  readonly previousNamedSibling: ISyntaxNode | null;
+  isNamed(): boolean;
+  isMissing(): boolean;
+  hasError(): boolean;
+  hasChanges(): boolean;
+  child(index: number): ISyntaxNode | null;
+  namedChild(index: number): ISyntaxNode | null;
+  childForFieldName(fieldName: string): ISyntaxNode | null;
+  equals(other: ISyntaxNode): boolean;
+}
+
+export interface ISyntaxCapture {
+  readonly name: string;
+  readonly node: ISyntaxNode;
+}
+
+class SyntaxNodeFacade implements ISyntaxNode {
+  readonly #raw: Parser.SyntaxNode;
+  readonly #generation: number;
+  readonly #isValid: () => boolean;
+  readonly #startPosition: Readonly<Parser.Point>;
+  readonly #endPosition: Readonly<Parser.Point>;
+  #children: readonly ISyntaxNode[] | null = null;
+  #namedChildren: readonly ISyntaxNode[] | null = null;
+
+  constructor(raw: Parser.SyntaxNode, generation: number, isValid: () => boolean) {
+    this.#raw = raw;
+    this.#generation = generation;
+    this.#isValid = isValid;
+    this.#startPosition = Object.freeze({ row: raw.startPosition.row, column: raw.startPosition.column });
+    this.#endPosition = Object.freeze({ row: raw.endPosition.row, column: raw.endPosition.column });
+    Object.freeze(this);
+  }
+
+  private assertValid(): void {
+    if (!this.#isValid()) {
+      throw new Error(
+        'Syntax node is no longer valid: the underlying tree was replaced or edited. ' +
+        'Call getRootNode() or nodeAtPoint() again to obtain a current node.'
+      );
+    }
+  }
+
+  private wrap(raw: Parser.SyntaxNode | null): ISyntaxNode | null {
+    return raw ? new SyntaxNodeFacade(raw, this.#generation, this.#isValid) : null;
+  }
+
+  get type(): string {
+    this.assertValid();
+    return this.#raw.type;
+  }
+
+  get text(): string {
+    this.assertValid();
+    return this.#raw.text;
+  }
+
+  get startIndex(): number {
+    this.assertValid();
+    return this.#raw.startIndex;
+  }
+
+  get endIndex(): number {
+    this.assertValid();
+    return this.#raw.endIndex;
+  }
+
+  get startPosition(): Readonly<Parser.Point> {
+    this.assertValid();
+    return this.#startPosition;
+  }
+
+  get endPosition(): Readonly<Parser.Point> {
+    this.assertValid();
+    return this.#endPosition;
+  }
+
+  get childCount(): number {
+    this.assertValid();
+    return this.#raw.childCount;
+  }
+
+  get namedChildCount(): number {
+    this.assertValid();
+    return this.#raw.namedChildCount;
+  }
+
+  get children(): readonly ISyntaxNode[] {
+    this.assertValid();
+    if (this.#children === null) {
+      this.#children = Object.freeze(this.#raw.children.map((child) => this.wrap(child)!));
+    }
+    return this.#children;
+  }
+
+  get namedChildren(): readonly ISyntaxNode[] {
+    this.assertValid();
+    if (this.#namedChildren === null) {
+      this.#namedChildren = Object.freeze(this.#raw.namedChildren.map((child) => this.wrap(child)!));
+    }
+    return this.#namedChildren;
+  }
+
+  get parent(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.parent);
+  }
+
+  get firstChild(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.firstChild);
+  }
+
+  get firstNamedChild(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.firstNamedChild);
+  }
+
+  get lastChild(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.lastChild);
+  }
+
+  get lastNamedChild(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.lastNamedChild);
+  }
+
+  get nextSibling(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.nextSibling);
+  }
+
+  get previousSibling(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.previousSibling);
+  }
+
+  get nextNamedSibling(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.nextNamedSibling);
+  }
+
+  get previousNamedSibling(): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.previousNamedSibling);
+  }
+
+  isNamed(): boolean {
+    this.assertValid();
+    return this.#raw.isNamed();
+  }
+
+  isMissing(): boolean {
+    this.assertValid();
+    return this.#raw.isMissing();
+  }
+
+  hasError(): boolean {
+    this.assertValid();
+    return this.#raw.hasError();
+  }
+
+  hasChanges(): boolean {
+    this.assertValid();
+    return this.#raw.hasChanges();
+  }
+
+  child(index: number): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.child(index));
+  }
+
+  namedChild(index: number): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.namedChild(index));
+  }
+
+  childForFieldName(fieldName: string): ISyntaxNode | null {
+    this.assertValid();
+    return this.wrap(this.#raw.childForFieldName(fieldName));
+  }
+
+  equals(other: ISyntaxNode): boolean {
+    if (!(other instanceof SyntaxNodeFacade)) return false;
+    if (this.#generation !== other.#generation) return false;
+    if (!this.#isValid() || !other.#isValid()) return false;
+    return this.#raw.id === other.#raw.id;
+  }
+}
+
+function positionToPoint(position: IPosition): Parser.Point {
+  return {
+    row: Math.max(0, Math.floor(position.lineNumber) - 1),
+    column: Math.max(0, Math.floor(position.column) - 1)
+  };
+}
+
 export class TreeSitterHighlighter implements ILineTokensProvider {
   private static isInitialized = false;
   private static initPromise: Promise<void> | null = null;
   private static loadedLanguages: Map<string, Parser.Language> = new Map();
-  private static loadedQueries: Map<string, Parser.Query> = new Map();
+  // language -> queryName -> query. The default queryName is 'highlights',
+  // which preserves the pre-existing single-query loading behaviour.
+  private static loadedQueries: Map<string, Map<string, Parser.Query>> = new Map();
   private static languageLoadPromises: Map<string, Promise<Parser.Language | null>> = new Map();
   private static readonly PARSE_CHUNK_SIZE = 32768;
   private static readonly QUERY_OVERSCAN_LINES = 32;
@@ -142,6 +372,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   private loadedParserLanguage: string | null = null;
   private parser: Parser | null = null;
   private tree: Parser.Tree | null = null;
+  private astGeneration = 0;
   private buffer: ITextBuffer | null = null;
   private lineTokensMap: Map<number, ILineToken[]> = new Map();
   private tokenizedLines: Set<number> = new Set();
@@ -196,18 +427,19 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   static async loadLanguage(
     name: string,
     wasmPathOrUrl?: string,
-    scmPathOrUrl?: string
+    scmPathOrUrl?: string,
+    queryName: string = 'highlights'
   ): Promise<Parser.Language | null> {
     await TreeSitterHighlighter.init();
     const existingLang = TreeSitterHighlighter.loadedLanguages.get(name);
     if (existingLang) {
-      if (!TreeSitterHighlighter.loadedQueries.has(name)) {
-        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl);
+      if (!TreeSitterHighlighter.hasLoadedQuery(name, queryName)) {
+        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl, queryName);
       }
       return existingLang;
     }
 
-    const cacheKey = wasmPathOrUrl || scmPathOrUrl ? `${name}|${wasmPathOrUrl || ''}|${scmPathOrUrl || ''}` : name;
+    const cacheKey = `${name}|${wasmPathOrUrl || ''}|${scmPathOrUrl || ''}|${queryName}`;
     const pending = TreeSitterHighlighter.languageLoadPromises.get(cacheKey);
     if (pending) {
       return pending;
@@ -234,8 +466,8 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       }
 
       // Attempt to load associated .scm queries (Helix / Neovim highlights)
-      if (!TreeSitterHighlighter.loadedQueries.has(name) && lang) {
-        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl);
+      if (!TreeSitterHighlighter.hasLoadedQuery(name, queryName) && lang) {
+        await TreeSitterHighlighter.loadQuery(name, scmPathOrUrl, queryName);
       }
 
       return lang;
@@ -252,18 +484,25 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   /**
    * Load and register an SCM query (e.g. highlights.scm) for a loaded language.
    */
-  static async loadQuery(name: string, scmPathOrUrl?: string): Promise<Parser.Query | null> {
+  static async loadQuery(
+    name: string,
+    scmPathOrUrl?: string,
+    queryName: string = 'highlights'
+  ): Promise<Parser.Query | null> {
     const lang = TreeSitterHighlighter.loadedLanguages.get(name);
     if (!lang) return null;
 
-    if (TreeSitterHighlighter.loadedQueries.has(name)) {
-      return TreeSitterHighlighter.loadedQueries.get(name)!;
+    const existing = TreeSitterHighlighter.getLoadedQuery(name, queryName);
+    if (existing) {
+      return existing;
     }
 
     try {
       let scmText = '';
       const defaultQueryPath = () => {
-        const fileName = `queries/${name}.scm`;
+        const fileName = queryName === 'highlights'
+          ? `queries/${name}.scm`
+          : `queries/${name}/${queryName}.scm`;
         if (typeof window !== 'undefined' || typeof document !== 'undefined') {
           return `${getBaseUrl()}${fileName}`;
         }
@@ -278,7 +517,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
 
       if (scmText && scmText.trim().length > 0) {
         const query = lang.query(scmText);
-        TreeSitterHighlighter.loadedQueries.set(name, query);
+        TreeSitterHighlighter.setLoadedQuery(name, queryName, query);
         return query;
       }
     } catch {
@@ -289,10 +528,29 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
   }
 
   /**
-   * Directly register an SCM query instance.
+   * Directly register an SCM query instance for a language under a query
+   * name. The default name is 'highlights', matching the historical
+   * single-query behaviour of registerQuery(name, query).
    */
-  static registerQuery(name: string, query: Parser.Query): void {
-    TreeSitterHighlighter.loadedQueries.set(name, query);
+  static registerQuery(name: string, query: Parser.Query, queryName: string = 'highlights'): void {
+    TreeSitterHighlighter.setLoadedQuery(name, queryName, query);
+  }
+
+  private static getLoadedQuery(language: string, queryName: string): Parser.Query | undefined {
+    return TreeSitterHighlighter.loadedQueries.get(language)?.get(queryName);
+  }
+
+  private static hasLoadedQuery(language: string, queryName: string): boolean {
+    return TreeSitterHighlighter.getLoadedQuery(language, queryName) !== undefined;
+  }
+
+  private static setLoadedQuery(language: string, queryName: string, query: Parser.Query): void {
+    let byName = TreeSitterHighlighter.loadedQueries.get(language);
+    if (!byName) {
+      byName = new Map<string, Parser.Query>();
+      TreeSitterHighlighter.loadedQueries.set(language, byName);
+    }
+    byName.set(queryName, query);
   }
 
   /**
@@ -351,10 +609,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     if (this.currentLanguage !== language) {
       this.currentLanguage = language;
       this.loadedParserLanguage = null;
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-        this.tree = null;
-      }
+      this.setTree(null);
       this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
@@ -433,13 +688,102 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     }
   }
 
+  /**
+   * Replace the current tree, deleting the old one. Every replacement bumps
+   * the AST generation so previously handed-out SyntaxNodeFacade views are
+   * invalidated instead of silently reading a deleted tree.
+   */
+  private setTree(newTree: Parser.Tree | null): void {
+    if (this.tree && this.tree !== newTree) {
+      try { this.tree.delete(); } catch (_) {}
+    }
+    this.tree = newTree;
+    this.astGeneration++;
+  }
+
+  /** Invalidate handed-out node views after an in-place tree.edit(). */
+  private invalidateAstSnapshot(): void {
+    this.astGeneration++;
+  }
+
+  private wrapNode(raw: Parser.SyntaxNode): ISyntaxNode {
+    const generation = this.astGeneration;
+    const tree = this.tree;
+    return new SyntaxNodeFacade(
+      raw,
+      generation,
+      () => this.astGeneration === generation && this.tree === tree
+    );
+  }
+
+  /**
+   * Read-only root of the current CST, or null when nothing is parsed
+   * (no buffer yet, empty buffer, language not ready, or disposed).
+   */
+  getRootNode(): ISyntaxNode | null {
+    if (!this.tree) return null;
+    try {
+      const root = this.tree.rootNode;
+      return root ? this.wrapNode(root) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Smallest named node at a 1-based editor position, or null when nothing
+   * is parsed. Positions outside the text resolve per Tree-sitter rules
+   * (typically to the root node).
+   */
+  nodeAtPoint(position: IPosition): ISyntaxNode | null {
+    if (!this.tree || !position || !Number.isFinite(position.lineNumber) || !Number.isFinite(position.column)) {
+      return null;
+    }
+    try {
+      const point = positionToPoint(position);
+      const raw = this.tree.rootNode.namedDescendantForPosition(point, point);
+      return raw ? this.wrapNode(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Captures of a registered query (default: 'highlights') for the current
+   * language and tree, optionally restricted to a 1-based range. Returns an
+   * empty array when no tree is parsed or the query name is not registered;
+   * the underlying Parser.Query is never exposed.
+   */
+  captures(
+    queryName: string = 'highlights',
+    range?: { readonly start?: IPosition; readonly end?: IPosition }
+  ): readonly ISyntaxCapture[] {
+    if (!this.tree) return Object.freeze([]);
+    const query = TreeSitterHighlighter.getLoadedQuery(this.currentLanguage, queryName);
+    if (!query) return Object.freeze([]);
+
+    try {
+      const root = this.tree.rootNode;
+      const startPoint: Parser.Point = range?.start ? positionToPoint(range.start) : { row: 0, column: 0 };
+      const endPoint: Parser.Point = range?.end
+        ? positionToPoint(range.end)
+        : { row: root.endPosition.row, column: root.endPosition.column };
+      const rawCaptures = query.captures(root, startPoint, endPoint);
+      return Object.freeze(
+        rawCaptures.map((capture) => Object.freeze({
+          name: capture.name,
+          node: this.wrapNode(capture.node)
+        }))
+      );
+    } catch {
+      return Object.freeze([]);
+    }
+  }
+
   dispose(): void {
     this.cancelAsyncParse();
     this.asyncUpdateListeners.clear();
-    if (this.tree) {
-      try { this.tree.delete(); } catch (_) {}
-      this.tree = null;
-    }
+    this.setTree(null);
     this.isPartialTree = false;
     if (this.parser) {
       try { this.parser.delete(); } catch (_) {}
@@ -550,16 +894,10 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       this.parser.setTimeoutMicros(0);
       this.parser.reset();
       const previewTree = this.parser.parse(inputFn, undefined, { includedRanges: [previewRange] });
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-      }
-      this.tree = previewTree ?? null;
+      this.setTree(previewTree ?? null);
       this.isPartialTree = Boolean(this.tree);
     } catch {
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-        this.tree = null;
-      }
+      this.setTree(null);
       this.isPartialTree = false;
     }
     this.lineTokensMap.clear();
@@ -616,10 +954,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       this.asyncParseInProgress = false;
 
       if (parsedTree) {
-        if (this.tree) {
-          try { this.tree.delete(); } catch (_) {}
-        }
-        this.tree = parsedTree;
+        this.setTree(parsedTree);
         this.isPartialTree = false;
         this.lineTokensMap.clear();
         this.tokenizedLines.clear();
@@ -642,10 +977,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     this.buffer = buffer;
     if (!this.parser || this.loadedParserLanguage !== this.currentLanguage) {
       this.cancelAsyncParse();
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-        this.tree = null;
-      }
+      this.setTree(null);
       this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
@@ -655,10 +987,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
     const docLen = buffer.getLength();
     if (docLen === 0) {
       this.cancelAsyncParse();
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-        this.tree = null;
-      }
+      this.setTree(null);
       this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
@@ -676,6 +1005,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
           for (let i = 0; i < editList.length; i++) {
             this.tree.edit(editList[i]);
           }
+          this.invalidateAstSnapshot();
           if (editList.length === 1) {
             this.applyCacheEditAndInvalidate(editList[0], []);
           } else {
@@ -702,6 +1032,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         for (let i = 0; i < editList.length; i++) {
           oldTree.edit(editList[i]);
         }
+        this.invalidateAstSnapshot();
 
         const newTree = this.parser.parse(inputFn, oldTree);
         if (!newTree) {
@@ -711,8 +1042,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         }
 
         const changedRanges = oldTree.getChangedRanges(newTree);
-        try { oldTree.delete(); } catch (_) {}
-        this.tree = newTree;
+        this.setTree(newTree);
         this.isPartialTree = false;
 
         if (editList.length === 1) {
@@ -723,10 +1053,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         }
       } else if (isLargeDoc) {
         this.cancelAsyncParse();
-        if (this.tree) {
-          try { this.tree.delete(); } catch (_) {}
-          this.tree = null;
-        }
+        this.setTree(null);
         this.isPartialTree = false;
         this.lineTokensMap.clear();
         this.tokenizedLines.clear();
@@ -734,23 +1061,17 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
         this.scheduleAsyncFullParse(buffer, this.parseGeneration);
       } else {
         this.cancelAsyncParse();
-        if (this.tree) {
-          try { this.tree.delete(); } catch (_) {}
-          this.tree = null;
-        }
+        this.setTree(null);
         this.isPartialTree = false;
         this.lineTokensMap.clear();
         this.tokenizedLines.clear();
         this.parser.setTimeoutMicros(0);
-        this.tree = this.parser.parse(inputFn) ?? null;
+        this.setTree(this.parser.parse(inputFn) ?? null);
       }
     } catch {
       this.cancelAsyncParse();
       // Fallback: clear stale tree/tokens on unexpected parser error
-      if (this.tree) {
-        try { this.tree.delete(); } catch (_) {}
-        this.tree = null;
-      }
+      this.setTree(null);
       this.isPartialTree = false;
       this.lineTokensMap.clear();
       this.tokenizedLines.clear();
@@ -878,7 +1199,7 @@ export class TreeSitterHighlighter implements ILineTokensProvider {
       this.lineTokensMap.delete(line);
     }
 
-    const query = TreeSitterHighlighter.loadedQueries.get(this.currentLanguage);
+    const query = TreeSitterHighlighter.getLoadedQuery(this.currentLanguage, 'highlights');
     if (!query) return;
 
     this.collectTokensFromQuery(query, this.tree.rootNode, this.buffer, startLine, endLine);
