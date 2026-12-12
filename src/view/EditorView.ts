@@ -27,6 +27,7 @@ import { ViewCurrentLineHighlight, LineHighlightMode } from './ViewCurrentLineHi
 import { ViewBracketMatch } from './ViewBracketMatch';
 import { ViewIndentGuides, IGuidesOptions } from './ViewIndentGuides';
 import { ViewDecorations, IDecorationItem } from './ViewDecorations';
+import { ViewScrollbar, type IScrollbarHost } from './ViewScrollbar';
 import { BracketMatching, type BracketMatch, IInvalidBracket } from '../core/language/BracketMatching';
 import { guessIndentation } from '../core/language/IndentationGuesser';
 import { InputController } from './InputController';
@@ -95,6 +96,7 @@ export class EditorView implements IEditorTouchHost {
   readonly touchSelectionController: TouchSelectionController;
   readonly suggestController: SuggestController;
   readonly findController: FindController;
+  readonly scrollbar: ViewScrollbar;
 
   buffer: ITextBuffer;
   private viewport: Viewport;
@@ -261,6 +263,35 @@ export class EditorView implements IEditorTouchHost {
     this.scrollContainer.appendChild(this.canvas);
     this.rootElement.appendChild(this.scrollContainer);
     targetElement.appendChild(this.rootElement);
+
+    // Scrollbar overlay: the native scroll container remains the source of
+    // truth for scroll position and dimensions. The overlay only reads them
+    // and writes back desired positions when its sliders are dragged.
+    const scrollbarHost: IScrollbarHost = {
+      getDimensions: () => ({
+        viewportWidth: this.scrollContainer.clientWidth || this.viewport.width,
+        viewportHeight: this.scrollContainer.clientHeight || this.viewport.height,
+        scrollWidth: this.scrollContainer.scrollWidth,
+        scrollHeight: this.scrollContainer.scrollHeight,
+      }),
+      getPosition: () => ({
+        scrollTop: this.scrollContainer.scrollTop,
+        scrollLeft: this.scrollContainer.scrollLeft,
+      }),
+      setPosition: (position) => {
+        if (position.scrollTop !== undefined) {
+          this.scrollContainer.scrollTop = position.scrollTop;
+          this.viewport.scrollTop = position.scrollTop;
+        }
+        if (position.scrollLeft !== undefined) {
+          const scrollLeft = this.isViewportWrapping() ? 0 : position.scrollLeft;
+          this.scrollContainer.scrollLeft = scrollLeft;
+          this.viewport.scrollLeft = scrollLeft;
+        }
+      },
+    };
+    this.scrollbar = new ViewScrollbar(scrollbarHost);
+    this.rootElement.appendChild(this.scrollbar.element);
 
     // 5. Setup Listeners, Mobile Touch Controller & Suggest Controller
     this.bindEvents();
@@ -445,6 +476,10 @@ export class EditorView implements IEditorTouchHost {
   disposeDecorations(owner: string): void {
     this.viewDecorations.disposeOwner(owner);
     this.render(true);
+  }
+
+  dispose(): void {
+    this.scrollbar.dispose();
   }
 
   setBuffer(newBuffer: ITextBuffer): void {
@@ -2344,6 +2379,10 @@ export class EditorView implements IEditorTouchHost {
       this.scrollContainer.style.overflowX = 'auto';
       this.rootElement.classList.remove('word-wrap');
     }
+
+    // Canvas size drives the native scroll size; keep the overlay in sync.
+    // (layout() funnels dimension changes through here.)
+    this.scrollbar?.update();
   }
 
   render(scrollOnly: boolean = false): void {
@@ -2466,6 +2505,7 @@ export class EditorView implements IEditorTouchHost {
       } else {
         this.viewport.scrollLeft = this.scrollContainer.scrollLeft;
       }
+      this.scrollbar.update();
       if (typeof requestAnimationFrame === 'function') {
         if (this.scrollRafId === null) {
           this.scrollRafId = requestAnimationFrame(() => {
