@@ -19,7 +19,7 @@ export interface IEditorTouchHost {
   readonly scrollContainer: HTMLElement;
   readonly buffer: ITextBuffer;
   getSelection(): Selection;
-  setSelection(selection: Selection): void;
+  setSelection(selection: Selection, origin?: 'navigation' | 'edit'): void;
   getTargetAtClientPoint(clientX: number, clientY: number): { position: Position };
   getWordAtPosition(pos: Position): { startColumn: number; endColumn: number; word: string } | null;
   getScrolledVisiblePosition(pos: Position): { top: number; left: number; height: number } | null;

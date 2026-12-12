@@ -48,7 +48,7 @@ export interface IEditorSuggestHost {
   getViewportBounds(): { width: number; height: number };
   getFontInfo?(): ISuggestFontInfo;
   getIndentationSettings(): { tabSize: number; insertSpaces: boolean };
-  setSelection(selection: Selection): void;
+  setSelection(selection: Selection, origin?: 'navigation' | 'edit'): void;
   applyTransactionalEdit(
     edits: ITransactionalEditItem[],
     finalSelection: Selection,
@@ -284,7 +284,7 @@ export class SuggestController implements IDisposable {
     );
     const baseOffset = startOffsets[0] ?? buffer.getOffsetAt(replaceRange.getStartPosition());
     const finalSelection = this.snippetSession.activate(baseOffset, prepared, this._host.getBuffer());
-    this._host.setSelection(finalSelection);
+    this._host.setSelection(finalSelection, 'edit');
   }
 
   acceptSuggestion(index?: number): boolean {
@@ -396,7 +396,7 @@ export class SuggestController implements IDisposable {
       const endPos = updatedBuffer.getPositionAt(mainStartOffset + mainText.length);
       finalSelection = Selection.fromPositions(endPos, endPos);
     }
-    this._host.setSelection(finalSelection);
+    this._host.setSelection(finalSelection, 'edit');
 
     // VS Code pattern: if item wasn't resolved yet, resolve asynchronously to apply lazy additionalTextEdits
     if (!item.isResolved && !Array.isArray(item.completion.additionalTextEdits)) {

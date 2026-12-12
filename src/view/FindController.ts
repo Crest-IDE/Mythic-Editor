@@ -35,7 +35,7 @@ export interface IFindStartOptions {
 export interface IFindControllerHost {
   getBuffer(): ITextBuffer;
   getSelection(): Selection;
-  setSelection(selection: Selection): void;
+  setSelection(selection: Selection, origin?: 'navigation' | 'edit'): void;
   revealRangeInCenter(range: IRange): void;
   getWordAtPosition(position: IPosition): { word: string; startColumn: number; endColumn: number } | null;
   applyTransactionalEdit(
@@ -378,7 +378,7 @@ export class FindController {
     }
 
     const endPos = this.host.getBuffer().getPositionAt(startOffset + replaceText.length);
-    this.host.setSelection(new Selection(endPos.lineNumber, endPos.column, endPos.lineNumber, endPos.column));
+    this.host.setSelection(new Selection(endPos.lineNumber, endPos.column, endPos.lineNumber, endPos.column), 'edit');
     this.decorations.setStartPosition(endPos);
 
     this.research(true);

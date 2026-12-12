@@ -144,6 +144,8 @@ export class EditorView implements IEditorTouchHost {
   private scrollRafId: number | null = null;
   private occurrenceCacheKey: string | null = null;
   private occurrenceCacheBuffer: ITextBuffer | null = null;
+  private occurrenceLastSeenVersion: number | null = null;
+  private occurrencesSuspended: boolean = false;
   private occurrenceLayerDirty: boolean = true;
   private isDisposed: boolean = false;
   private foldingEnabled: boolean = true;
@@ -329,9 +331,9 @@ export class EditorView implements IEditorTouchHost {
           tabSize: this.tabSize,
           insertSpaces: true
         }),
-        setSelection: (sel) => {
+        setSelection: (sel, origin) => {
           this.touchSelectionController?.setSuppressSelectionUi(true);
-          this.setSelection(sel);
+          this.setSelection(sel, origin);
         },
         applyTransactionalEdit: (edits, finalSelection, undoStopBefore, undoStopAfter) =>
           this.applyTransactionalEdit(edits, finalSelection, undoStopBefore, undoStopAfter)
@@ -343,9 +345,9 @@ export class EditorView implements IEditorTouchHost {
       {
         getBuffer: () => this.buffer,
         getSelection: () => this.selection,
-        setSelection: (sel) => {
+        setSelection: (sel, origin) => {
           this.touchSelectionController?.setSuppressSelectionUi(true);
-          this.setSelection(sel);
+          this.setSelection(sel, origin);
         },
         revealRangeInCenter: (range) =>
           this.revealLine(range.startLineNumber, range.startColumn, true, true),
@@ -1821,24 +1823,97 @@ export class EditorView implements IEditorTouchHost {
    * Recompute word-occurrence highlights for the word under the cursor.
    * Returns true when the decoration set changed (callers that do not render
    * afterwards, such as setSelection, must render to paint the change).
-   * Results are cached by word + buffer revision (ITextBuffer.getVersionId),
-   * so scroll renders stay O(1) while every content mutation — including
-   * same-length edits made directly on the buffer — invalidates the cache.
+   *
+   * Suspension: a same-buffer version advance means the document was
+   * edited (typing, delete, paste, undo/redo, direct buffer edits) — clear
+   * highlights and stay suspended until the next navigation-origin
+   * setSelection (see the origin handling there).
+   * Buffer replacement is a RESET (rescope identity+version, then compute
+   * normally at the new selection). Results are otherwise cached by
+   * word + buffer revision so scroll renders stay O(1).
+   *
+   * Fallback limitation: custom buffers without getVersionId() get no
+   * reliable suspension or same-length-edit detection (legacy
+   * length/line-count cache key only).
    */
+  /**
+   * The word eligible for occurrence highlighting, or null when the current
+   * selection is not a caret / range wholly inside a single word on one line
+   * (VS Code WordHighlighter guard: the selection must be inside a word or
+   * surround one word at most; multiline or beyond-word selections clear).
+   */
+  private getOccurrenceWord(): { word: string; startColumn: number; endColumn: number } | null {
+    const start = this.selection.getStartPosition();
+    const end = this.selection.getEndPosition();
+    if (start.lineNumber !== end.lineNumber) return null;
+    const word = this.getWordAtPosition(start);
+    if (!word) return null;
+    if (word.startColumn > start.column || end.column > word.endColumn) return null;
+    return word;
+  }
+
+  /**
+   * Transition to SUSPENDED, clearing any existing occurrence decorations.
+   * Returns true when decorations were actually cleared (a repaint is due).
+   * Used by version-advance detection and by edit-origin selection changes
+   * that involve no buffer mutation (e.g. auto-close overtype).
+   */
+  private suspendOccurrences(): boolean {
+    if (this.occurrencesSuspended) return false;
+    this.occurrencesSuspended = true;
+    const hadItems = this.occurrenceCacheKey !== null;
+    this.occurrenceCacheKey = null;
+    if (!hadItems) return false;
+    this.occurrenceDecorations.clearDecorations(OCCURRENCE_DECORATION_OWNER, 'occurrences');
+    this.occurrenceLayerDirty = true;
+    return true;
+  }
+
   private updateOccurrences(): boolean {
-    if (this.isDisposed) return false;
-    const word = this.getWordAtPosition(this.selection.getPosition())?.word ?? null;
-    const versionId = typeof this.buffer.getVersionId === 'function' ? this.buffer.getVersionId() : null;
+    if (this.isDisposed || !this.occurrenceDecorations) return false;
+
+    const buffer = this.buffer;
+    const versionId = typeof buffer.getVersionId === 'function' ? buffer.getVersionId() : null;
+    const hadItems = this.occurrenceCacheKey !== null;
+
+    if (this.occurrenceCacheBuffer !== buffer) {
+      // Buffer replacement: RESET occurrence state for the new document.
+      this.occurrenceCacheBuffer = buffer;
+      this.occurrenceCacheKey = null;
+      this.occurrenceLastSeenVersion = versionId;
+      this.occurrencesSuspended = false;
+      if (hadItems) {
+        this.occurrenceDecorations.clearDecorations(OCCURRENCE_DECORATION_OWNER, 'occurrences');
+        this.occurrenceLayerDirty = true;
+      }
+    } else if (
+      versionId !== null &&
+      this.occurrenceLastSeenVersion !== null &&
+      versionId !== this.occurrenceLastSeenVersion
+    ) {
+      // Same buffer edited since last compute: suspend and clear (once).
+      this.occurrenceLastSeenVersion = versionId;
+      return this.suspendOccurrences();
+    }
+
+    if (this.occurrencesSuspended) {
+      return false;
+    }
+
+    const word = this.getOccurrenceWord()?.word ?? null;
     const cacheKey = word === null
       ? null
       : versionId !== null
         ? `${word}|v${versionId}`
-        : `${word}|${this.buffer.getLength()}|${this.buffer.getLineCount()}`;
-    if (this.occurrenceCacheBuffer === this.buffer && this.occurrenceCacheKey === cacheKey) {
+        : `${word}|${buffer.getLength()}|${buffer.getLineCount()}`;
+    if (this.occurrenceCacheBuffer === buffer && this.occurrenceCacheKey === cacheKey) {
       return false;
     }
-    this.occurrenceCacheBuffer = this.buffer;
+    this.occurrenceCacheBuffer = buffer;
     this.occurrenceCacheKey = cacheKey;
+    if (versionId !== null) {
+      this.occurrenceLastSeenVersion = versionId;
+    }
 
     if (word === null) {
       this.occurrenceDecorations.clearDecorations(OCCURRENCE_DECORATION_OWNER, 'occurrences');
@@ -1946,7 +2021,7 @@ export class EditorView implements IEditorTouchHost {
     this.editStack.pushStackElement();
     // Suppress floating toolbar & handles when IME/Gboard creates a range selection (e.g. Backspace swipe-delete)
     this.touchSelectionController?.setSuppressSelectionUi(clampedStart !== clampedEnd);
-    this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column));
+    this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column), 'edit');
     this.suggestController.onDidChangeSelection(this.selection, 'keyboard');
   }
 
@@ -2000,7 +2075,7 @@ export class EditorView implements IEditorTouchHost {
     this.inputController.setContext(windowText, selStart - winStart, selEnd - winStart, winStart, true);
   }
 
-  setSelection(newSelection: Selection): void {
+  setSelection(newSelection: Selection, origin: 'navigation' | 'edit' = 'navigation'): void {
     this.selection = newSelection;
     if (newSelection.isEmpty()) {
       this.touchSelectionController?.setSuppressSelectionUi(false);
@@ -2029,7 +2104,25 @@ export class EditorView implements IEditorTouchHost {
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
     this.findController?.onDidChangeCursorPosition(pos);
+    // Occurrence highlighting origin handling: navigation selections first
+    // consume any pending edit detection, then unsuspend and recompute.
+    // Edit-origin selections (IME sync, overtype, post-edit placements)
+    // suspend without recomputing.
+    let occurrencesChanged = false;
+    if (origin === 'navigation') {
+      occurrencesChanged = this.updateOccurrences();
+      if (this.occurrencesSuspended && this.getOccurrenceWord() !== null) {
+        this.occurrencesSuspended = false;
+        this.occurrenceCacheKey = null;
+        occurrencesChanged = true;
+      }
+    } else {
+      occurrencesChanged = this.suspendOccurrences();
+    }
     if (this.updateOccurrences()) {
+      occurrencesChanged = true;
+    }
+    if (occurrencesChanged) {
       this.render(true);
     }
   }
@@ -3082,7 +3175,7 @@ export class EditorView implements IEditorTouchHost {
       // Monaco Auto Closing Overtype Operation: skip over matching close character
       if (text.length === 1 && AutoClosingPairs.isOvertype(text, charAfter, charBefore)) {
         this.editStack.pushStackElement();
-        this.setSelection(new Selection(pos.lineNumber, pos.column + 1, pos.lineNumber, pos.column + 1));
+        this.setSelection(new Selection(pos.lineNumber, pos.column + 1, pos.lineNumber, pos.column + 1), 'edit');
         this.suggestController.onDidType(text);
         return;
       }
