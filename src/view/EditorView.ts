@@ -16,6 +16,7 @@ import {
   WrappingIndent,
   type WordBreakMode
 } from '../core/model';
+import { SearchParams, USUAL_WORD_SEPARATORS, findMatches } from '../core/find/TextModelSearch';
 import { FontMetrics, IFontMetrics } from './FontMetrics';
 import { Viewport } from './Viewport';
 import { RenderedLinesCollection, ILineToken, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
@@ -48,6 +49,8 @@ import type { ICompletionProvider, ISuggestOptions } from '../core/suggest/Compl
 import { SuggestController, type ITransactionalEditItem } from './SuggestController';
 import { getWordBoundsAtPosition } from '../core/suggest/BuiltInProviders';
 import './editor.css';
+
+const OCCURRENCE_DECORATION_OWNER = 'mythic-occurrences';
 
 export interface IEditorEdit {
   range: {
@@ -111,6 +114,7 @@ export class EditorView implements IEditorTouchHost {
   private bracketMatch: ViewBracketMatch;
   private indentGuides: ViewIndentGuides;
   private viewDecorations: ViewDecorations;
+  private occurrenceDecorations: ViewDecorations;
   private inputController: InputController;
 
   private selection: Selection = new Selection(1, 1, 1, 1);
@@ -138,6 +142,10 @@ export class EditorView implements IEditorTouchHost {
   private backgroundWrapCursor: number = 1;
   private hasPendingBackgroundWraps: boolean = false;
   private scrollRafId: number | null = null;
+  private occurrenceCacheKey: string | null = null;
+  private occurrenceCacheBuffer: ITextBuffer | null = null;
+  private occurrenceLayerDirty: boolean = true;
+  private isDisposed: boolean = false;
   private foldingEnabled: boolean = true;
   private lineNumbers: LineNumbersMode = 'on';
   private foldingMarkers?: FoldingMarkers;
@@ -222,6 +230,7 @@ export class EditorView implements IEditorTouchHost {
     this.bracketMatch = new ViewBracketMatch(this.viewport);
     this.indentGuides = new ViewIndentGuides(this.viewport, options.guides);
     this.viewDecorations = new ViewDecorations(this.viewport);
+    this.occurrenceDecorations = new ViewDecorations(this.viewport);
     if (options.matchBrackets !== undefined) {
       this.matchBrackets = options.matchBrackets;
     }
@@ -252,6 +261,7 @@ export class EditorView implements IEditorTouchHost {
     // Assemble DOM
     this.linesContent.appendChild(this.lineHighlight.element);
     this.linesContent.appendChild(this.viewDecorations.element);
+    this.linesContent.appendChild(this.occurrenceDecorations.element);
     this.linesContent.appendChild(this.indentGuides.container);
     this.linesContent.appendChild(this.selectionOverlay.container);
     this.linesContent.appendChild(this.bracketMatch.container);
@@ -479,6 +489,9 @@ export class EditorView implements IEditorTouchHost {
   }
 
   dispose(): void {
+    this.isDisposed = true;
+    this.occurrenceDecorations.disposeOwner(OCCURRENCE_DECORATION_OWNER);
+    this.occurrenceDecorations.element.innerHTML = '';
     this.scrollbar.dispose();
   }
 
@@ -1804,6 +1817,53 @@ export class EditorView implements IEditorTouchHost {
     };
   }
 
+  /**
+   * Recompute word-occurrence highlights for the word under the cursor.
+   * Returns true when the decoration set changed (callers that do not render
+   * afterwards, such as setSelection, must render to paint the change).
+   * Results are cached by word + buffer revision (ITextBuffer.getVersionId),
+   * so scroll renders stay O(1) while every content mutation — including
+   * same-length edits made directly on the buffer — invalidates the cache.
+   */
+  private updateOccurrences(): boolean {
+    if (this.isDisposed) return false;
+    const word = this.getWordAtPosition(this.selection.getPosition())?.word ?? null;
+    const versionId = typeof this.buffer.getVersionId === 'function' ? this.buffer.getVersionId() : null;
+    const cacheKey = word === null
+      ? null
+      : versionId !== null
+        ? `${word}|v${versionId}`
+        : `${word}|${this.buffer.getLength()}|${this.buffer.getLineCount()}`;
+    if (this.occurrenceCacheBuffer === this.buffer && this.occurrenceCacheKey === cacheKey) {
+      return false;
+    }
+    this.occurrenceCacheBuffer = this.buffer;
+    this.occurrenceCacheKey = cacheKey;
+
+    if (word === null) {
+      this.occurrenceDecorations.clearDecorations(OCCURRENCE_DECORATION_OWNER, 'occurrences');
+      this.occurrenceLayerDirty = true;
+      return true;
+    }
+
+    const params = new SearchParams(word, false, true, USUAL_WORD_SEPARATORS);
+    const lineCount = this.buffer.getLineCount();
+    const range = new Range(1, 1, lineCount, this.buffer.getLineLength(lineCount) + 1);
+    const matches = findMatches(this.buffer, params, range, false);
+    this.occurrenceDecorations.setDecorations(
+      OCCURRENCE_DECORATION_OWNER,
+      'occurrences',
+      matches.map((m) => ({
+        startLineNumber: m.range.startLineNumber,
+        startColumn: m.range.startColumn,
+        endColumn: m.range.endColumn,
+        kind: 'occurrence' as const,
+      }))
+    );
+    this.occurrenceLayerDirty = true;
+    return true;
+  }
+
   getScrolledVisiblePosition(pos: Position): { top: number; left: number; height: number } | null {
     const viewPos = this.convertModelPositionToViewPosition(pos);
     const lineTop = this.viewport.topPadding + this.viewport.getLineTop(viewPos.lineNumber);
@@ -1969,6 +2029,9 @@ export class EditorView implements IEditorTouchHost {
     this.updateBracketMatch();
     this.touchSelectionController?.scheduleUiUpdate();
     this.findController?.onDidChangeCursorPosition(pos);
+    if (this.updateOccurrences()) {
+      this.render(true);
+    }
   }
 
   openFind(): void {
@@ -2438,7 +2501,8 @@ export class EditorView implements IEditorTouchHost {
 
     const startModelLine = this.getViewLineLocation(visible.startLineNumber).modelLineNumber;
     const endModelLine = this.getViewLineLocation(visible.endLineNumber).modelLineNumber;
-    this.viewDecorations.render(startModelLine, endModelLine, this.buffer, {
+    this.updateOccurrences();
+    const decorationMapper = {
       isLineHidden: (modelLineNumber: number) => this.foldingModel.isLineHidden(modelLineNumber),
       getViewLinesForModelLine: (modelLineNumber: number) => {
         if (this.wordWrap === 'off' && !this.foldingModel.hasCollapsedFolds()) {
@@ -2461,7 +2525,15 @@ export class EditorView implements IEditorTouchHost {
         return { viewLineNumber: vp.lineNumber, viewColumn: vp.column };
       },
       getViewLineContent: (viewLineNumber: number) => this.getViewLineContent(viewLineNumber)
-    });
+    };
+    this.viewDecorations.render(startModelLine, endModelLine, this.buffer, decorationMapper);
+    // Occurrence elements live in document coordinates inside the scrolling
+    // content, so they only need repainting when the set (or line mapping)
+    // changed — not on every scroll frame.
+    if (this.occurrenceLayerDirty || !scrollOnly) {
+      this.occurrenceDecorations.render(startModelLine, endModelLine, this.buffer, decorationMapper);
+      this.occurrenceLayerDirty = false;
+    }
 
     if (scrollOnly && !wrapsChanged) {
       return;

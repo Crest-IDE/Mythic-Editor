@@ -54,6 +54,7 @@
   --mythic-scrollbar-slider-bg: rgba(121, 121, 121, 0.4);
   --mythic-scrollbar-slider-hover-bg: rgba(100, 100, 100, 0.7);
   --mythic-scrollbar-slider-active-bg: rgba(191, 191, 191, 0.4);
+  --mythic-occurrence-bg: rgba(121, 121, 121, 0.28);
   background-color: var(--mythic-editor-bg);
   color: var(--mythic-editor-fg);
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -575,6 +576,13 @@
   position: absolute;
   border-radius: 2px;
   pointer-events: none;
+}
+
+.mythic-deco-occurrence {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+  background-color: var(--mythic-occurrence-bg, rgba(121, 121, 121, 0.28));
 }
 
 /* VS Code-faithful Suggest / Completion Widget & Details Overlay */

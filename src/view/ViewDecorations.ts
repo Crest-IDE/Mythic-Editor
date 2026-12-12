@@ -1,7 +1,7 @@
 import { ITextBuffer } from '../core/buffer/ITextBuffer';
 import { Viewport } from './Viewport';
 
-export type DecorationKind = 'line' | 'squiggle' | 'underline';
+export type DecorationKind = 'line' | 'squiggle' | 'underline' | 'occurrence';
 
 export interface IDecorationItem {
   line?: number;
@@ -36,6 +36,7 @@ export interface IViewDecorationMapper {
 export class ViewDecorations {
   readonly element: HTMLElement;
   private collections: Map<string, IDecorationItem[]> = new Map();
+  private elementPool: Map<string, HTMLElement[]> = new Map();
 
   constructor(private readonly viewport: Viewport) {
     this.element = document.createElement('div');
@@ -64,17 +65,50 @@ export class ViewDecorations {
     }
   }
 
+  private _harvestElements(): void {
+    const element = this.element as HTMLElement & { firstChild?: unknown };
+    if (typeof element.removeChild !== 'function') return;
+    let child = element.firstChild as HTMLElement | null;
+    while (child) {
+      element.removeChild(child);
+      const className = (child as HTMLElement).className ?? '';
+      const pool = this.elementPool.get(className) ?? [];
+      pool.push(child as HTMLElement);
+      this.elementPool.set(className, pool);
+      child = element.firstChild as HTMLElement | null;
+    }
+  }
+
+  private _acquireElement(tagName: string, className: string): HTMLElement {
+    const pool = this.elementPool.get(className);
+    const el = (pool && pool.length > 0 ? pool.pop()! : document.createElement(tagName)) as HTMLElement;
+    el.className = className;
+    try {
+      (el.style as unknown as { cssText: string }).cssText = '';
+    } catch {
+      // Ignore: some DOM mocks have read-only styles.
+    }
+    return el;
+  }
+
   render(
     visibleStartModelLine: number,
     visibleEndModelLine: number,
     buffer: ITextBuffer,
     mapper?: IViewDecorationMapper
   ): void {
+    this._harvestElements();
     this.element.innerHTML = '';
     if (this.collections.size === 0) return;
 
     const lineHeight = this.viewport.lineHeight;
-    const fragment = document.createDocumentFragment();
+    // Tolerate DOM mocks without a working createDocumentFragment.
+    const docFragment = typeof document.createDocumentFragment === 'function'
+      ? document.createDocumentFragment()
+      : null;
+    const fragment = docFragment && typeof docFragment.appendChild === 'function'
+      ? docFragment
+      : document.createElement('div');
     const lineCount = buffer.getLineCount();
 
     for (const items of this.collections.values()) {
@@ -95,8 +129,7 @@ export class ViewDecorations {
 
         if ((item.kind === 'line' && !isRangeLineBg) || item.wholeLine) {
           for (let vl = viewSpan.startViewLine; vl <= viewSpan.endViewLine; vl++) {
-            const el = document.createElement('div');
-            el.className = 'mythic-deco-line';
+            const el = this._acquireElement('div', 'mythic-deco-line');
             el.style.top = `${this.viewport.getLineTop(vl)}px`;
             el.style.height = `${lineHeight}px`;
             if (item.color) el.style.backgroundColor = item.color;
@@ -104,7 +137,7 @@ export class ViewDecorations {
           }
         }
 
-        if (isRangeLineBg || item.kind === 'squiggle' || item.kind === 'underline') {
+        if (isRangeLineBg || item.kind === 'occurrence' || item.kind === 'squiggle' || item.kind === 'underline') {
           const startCol = Math.max(1, Number(item.startColumn ?? 1));
           const endCol = Math.max(startCol + 1, Number(item.endColumn ?? startCol + 1));
 
@@ -126,8 +159,14 @@ export class ViewDecorations {
             const left = this.viewport.getColumnLeft(segStartCol, viewContent);
             const right = this.viewport.getColumnLeft(Math.max(segStartCol + 1, segEndCol), viewContent);
 
-            const el = document.createElement('div');
-            el.className = isRangeLineBg ? 'mythic-deco-inline-range' : 'mythic-deco-squiggle';
+            const el = this._acquireElement(
+              'div',
+              isRangeLineBg
+                ? 'mythic-deco-inline-range'
+                : item.kind === 'occurrence'
+                  ? 'mythic-deco-occurrence'
+                  : 'mythic-deco-squiggle'
+            );
             el.style.top = `${this.viewport.getLineTop(vl)}px`;
             el.style.height = `${lineHeight}px`;
             el.style.left = `${left}px`;
@@ -144,8 +183,7 @@ export class ViewDecorations {
           const viewContent = mapper
             ? mapper.getViewLineContent(targetViewLine)
             : buffer.getLineContent(line);
-          const badge = document.createElement('span');
-          badge.className = 'mythic-deco-after';
+          const badge = this._acquireElement('span', 'mythic-deco-after');
           badge.style.top = `${this.viewport.getLineTop(targetViewLine)}px`;
           badge.style.height = `${lineHeight}px`;
           badge.style.lineHeight = `${lineHeight}px`;

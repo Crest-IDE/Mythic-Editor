@@ -86,4 +86,12 @@ export interface ITextBuffer {
    * Create a Range corresponding to an offset and length.
    */
   getRangeAt(offset: number, length: number): Range;
+
+  /**
+   * Monotonically increasing revision counter, incremented on every content
+   * mutation (insert/delete/EOL normalization). Lets consumers cache derived
+   * data (search results, highlights) keyed by document revision instead of
+   * guessing from length/line-count heuristics.
+   */
+  getVersionId(): number;
 }

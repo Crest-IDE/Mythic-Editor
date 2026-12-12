@@ -13,6 +13,7 @@ import { createLineStartsFast } from './pieceTree/lineStarts';
 
 export class PieceTreeTextBuffer implements ITextBuffer {
   private _pieceTree: PieceTreeBase;
+  private _versionId = 0;
 
   constructor(value: string = '', defaultEOL: '\n' | '\r\n' = '\n') {
     const chunks: StringBuffer[] = [];
@@ -56,12 +57,18 @@ export class PieceTreeTextBuffer implements ITextBuffer {
 
   setEOL(eol: '\n' | '\r\n'): void {
     this._pieceTree.setEOL(eol);
+    this._versionId++;
+  }
+
+  getVersionId(): number {
+    return this._versionId;
   }
 
   insert(offset: number, text: string): void {
     if (text.length === 0) return;
     const clampedOffset = Math.max(0, Math.min(offset, this.getLength()));
     this._pieceTree.insert(clampedOffset, text);
+    this._versionId++;
   }
 
   delete(offset: number, count: number): void {
@@ -70,6 +77,7 @@ export class PieceTreeTextBuffer implements ITextBuffer {
     const clampedCount = Math.min(count, this.getLength() - clampedOffset);
     if (clampedCount <= 0) return;
     this._pieceTree.delete(clampedOffset, clampedCount);
+    this._versionId++;
   }
 
   deleteRange(range: IRange): void {
