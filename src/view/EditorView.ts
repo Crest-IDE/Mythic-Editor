@@ -2021,7 +2021,10 @@ export class EditorView implements IEditorTouchHost {
     this.editStack.pushStackElement();
     // Suppress floating toolbar & handles when IME/Gboard creates a range selection (e.g. Backspace swipe-delete)
     this.touchSelectionController?.setSuppressSelectionUi(clampedStart !== clampedEnd);
-    this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column), 'edit');
+    // Only reached via the InputController selectionchange listener, which
+    // guarantees non-composing, text-unchanged cursor movement (e.g. Gboard
+    // spacebar glide) — that is navigation, not an edit.
+    this.setSelection(new Selection(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column));
     this.suggestController.onDidChangeSelection(this.selection, 'keyboard');
   }
 

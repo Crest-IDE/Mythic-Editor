@@ -197,4 +197,51 @@ describe('Gboard Spacebar Cursor Swipe & Surrounding TextArea Window', () => {
     tsc.updateUiNow();
     expect(tsc.floatingToolbar.classList.contains('visible')).toBe(true);
   });
+
+  it('spacebar glide restores occurrence highlighting; composition stays suspended', () => {
+    const env = setupInteractiveTextAreaEnv();
+    const mount = env.createMount();
+    const buf = new PieceTreeTextBuffer('foo bar foo', '\n');
+    const editor = new EditorView(mount as unknown as HTMLElement, buf);
+    const occCount = () =>
+      ((editor as any).occurrenceDecorations.collections.get('mythic-occurrences:occurrences') as
+        | unknown[]
+        | undefined)?.length ?? 0;
+
+    editor.setPosition(new Position(1, 1));
+    editor.focus();
+    expect(occCount()).toBe(2); // "foo" x2
+
+    // Typing suspends occurrence highlighting.
+    editor.typeText('x'); // "xfoo bar foo"
+    expect(occCount()).toBe(0);
+
+    const ta = (editor as any).inputController.textArea;
+    vi.advanceTimersByTime(150); // past the programmatic-selection ignore window
+
+    // Gboard spacebar glide into "bar" (offset 6) behaves like navigation.
+    ta.setSelectionRange(6, 6);
+    env.fireSelectionChange();
+    expect(editor.getPosition().column).toBe(7);
+    expect(occCount()).toBe(1); // "bar" restored immediately
+
+    // During IME composition, selection syncs are swallowed entirely...
+    ta.dispatchEvent({ type: 'compositionstart' });
+    ta.setSelectionRange(1, 1);
+    env.fireSelectionChange();
+    expect(editor.getPosition().column).toBe(7); // editor selection unchanged
+
+    // ...and committing the composition is an edit that suspends again.
+    ta.dispatchEvent({ type: 'compositionend', data: 'y' });
+    expect(occCount()).toBe(0);
+
+    // A later spacebar glide restores highlighting for the new word.
+    vi.advanceTimersByTime(150);
+    ta.setSelectionRange(1, 1); // inside "xfoo"
+    env.fireSelectionChange();
+    expect(editor.getPosition().column).toBe(2);
+    expect(occCount()).toBe(1); // "xfoo"
+
+    editor.dispose();
+  });
 });

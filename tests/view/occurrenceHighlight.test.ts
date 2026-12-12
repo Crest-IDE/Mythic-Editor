@@ -417,7 +417,7 @@ describe('EditorView occurrence highlighting', () => {
     editor.dispose();
   });
 
-  it('IME selection sync cannot unsuspend highlighting', () => {
+  it('selection sync acts as navigation; explicit edit-origin stays suspended', () => {
     const editor = createEditor('foo bar foo');
 
     editor.setPosition(new Position(1, 1));
@@ -426,14 +426,20 @@ describe('EditorView occurrence highlighting', () => {
     editor.typeText('x'); // suspends ("xfoo bar foo")
     expect(countOccurrences(editor)).toBe(0);
 
+    // Direct sync calls represent the InputController selectionchange
+    // listener path, which guarantees non-composing, text-unchanged cursor
+    // movement (e.g. Gboard spacebar glide) — navigation, so highlights
+    // restore. (Composition itself is covered via the real InputController
+    // pathway in gboardSpacebarSwipe.test.ts.)
     const syncFromIme = (editor as any).handleInputSelectionOffsetChange.bind(editor);
     syncFromIme(1, 1); // inside "xfoo"
-    expect(countOccurrences(editor)).toBe(0);
+    expect(countOccurrences(editor)).toBe(1);
     syncFromIme(6, 6); // inside "bar"
-    expect(countOccurrences(editor)).toBe(0);
+    expect(countOccurrences(editor)).toBe(1);
 
-    // Repeated explicit edit-origin selections never unsuspend.
+    // Repeated explicit edit-origin selections suspend and never unsuspend.
     editor.setSelection(new Selection(1, 2, 1, 2), 'edit');
+    expect(countOccurrences(editor)).toBe(0);
     editor.setSelection(new Selection(1, 6, 1, 6), 'edit');
     expect(countOccurrences(editor)).toBe(0);
 
@@ -459,9 +465,12 @@ describe('EditorView occurrence highlighting', () => {
     editor.render();
     expect(countOccurrences(editor)).toBe(0);
 
-    // IME selection sync back into a word must not unsuspend.
+    // Direct sync calls represent the InputController listener path, which
+    // only forwards non-composing, text-unchanged cursor movement — that is
+    // navigation, so it restores highlighting. (Actual composition
+    // swallowing is covered via the real pathway in gboardSpacebarSwipe.)
     (editor as any).handleInputSelectionOffsetChange(1, 1);
-    expect(countOccurrences(editor)).toBe(0);
+    expect(countOccurrences(editor)).toBe(1); // "foo"
 
     // Navigation restores.
     editor.setPosition(new Position(1, 1));
