@@ -2385,6 +2385,9 @@ export class EditorView implements IEditorTouchHost {
     if (newOptions.renderLineHighlight !== undefined) {
       this.setRenderLineHighlight(newOptions.renderLineHighlight);
     }
+    if (newOptions.matchBrackets !== undefined) {
+      this.matchBrackets = newOptions.matchBrackets;
+    }
     if (newOptions.guides !== undefined) {
       this.indentGuides.setOptions(newOptions.guides);
     }
@@ -2473,6 +2476,7 @@ export class EditorView implements IEditorTouchHost {
       return;
     }
     if (
+      newOptions.matchBrackets !== undefined ||
       newOptions.guides !== undefined ||
       newOptions.tabSize !== undefined ||
       newOptions.indentSize !== undefined ||

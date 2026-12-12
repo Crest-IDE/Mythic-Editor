@@ -158,6 +158,23 @@ describe('schema defaults match actual EditorView behavior', () => {
     expect(() => wrappingIndentFromSetting('Same')).toThrow();
   });
 
+  it('matchBrackets updates at runtime via updateOptions', () => {
+    const editor = createEditor('a(bc)d');
+    editor.setPosition(new Position(1, 4)); // inside "(bc)", not on a bracket
+
+    // Default 'always': enclosing pair is found.
+    expect((editor as any).matchBrackets).toBe(definition('editor.matchBrackets').default);
+    expect(editor.matchBracket()).not.toBeNull();
+
+    editor.updateOptions({ matchBrackets: 'never' });
+    expect(editor.matchBracket()).toBeNull();
+
+    editor.updateOptions({ matchBrackets: 'always' });
+    expect(editor.matchBracket()).not.toBeNull();
+
+    editor.dispose();
+  });
+
   it('wrappingIndent accepts numeric and string forms in constructor and updateOptions', () => {
     const numeric = createEditor('hello world this is a long line', {
       wrappingIndent: WrappingIndent.DeepIndent,
