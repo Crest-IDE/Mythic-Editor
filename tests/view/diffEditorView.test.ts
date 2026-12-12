@@ -1,6 +1,20 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { DiffEditorView } from '@mythic/view/DiffEditorView';
+import type { EditorView } from '@mythic/view/EditorView';
 import { setupMockDom, MockElement } from '../helpers/mockDom';
+
+function pointerEvent(type: string, props: Record<string, unknown> = {}): any {
+  return {
+    type,
+    button: 0,
+    pointerId: 1,
+    clientX: 0,
+    clientY: 0,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ...props,
+  };
+}
 
 describe('DiffEditorView (Side-by-Side & Mobile Inline)', () => {
   let createMount: () => MockElement;
@@ -120,5 +134,91 @@ describe('DiffEditorView (Side-by-Side & Mobile Inline)', () => {
     expect(diff.isSideBySide()).toBe(true);
 
     diff.dispose();
+  });
+
+  it('dispose() disposes both side-by-side pane scrollbars and is idempotent', () => {
+    const mount = createMount();
+    mount.clientWidth = 960;
+
+    const diff = new DiffEditorView(mount as unknown as HTMLElement, {
+      originalText: 'a\nb\nc',
+      modifiedText: 'a\nB\nc'
+    });
+
+    // Each pane owns an independent scrollbar instance mounted in its editor root.
+    expect(diff.originalEditor.scrollbar).not.toBe(diff.modifiedEditor.scrollbar);
+    expect(diff.originalEditor.scrollbar.element.parentNode).not.toBeNull();
+    expect(diff.modifiedEditor.scrollbar.element.parentNode).not.toBeNull();
+
+    const origElement = diff.originalEditor.scrollbar.element;
+    const modElement = diff.modifiedEditor.scrollbar.element;
+
+    diff.dispose();
+    expect(origElement.parentNode).toBeNull();
+    expect(modElement.parentNode).toBeNull();
+
+    // Disposal is idempotent: a second dispose() is safe.
+    expect(() => diff.dispose()).not.toThrow();
+    expect(origElement.parentNode).toBeNull();
+    expect(modElement.parentNode).toBeNull();
+  });
+
+  it('dispose() disposes the inline editor scrollbar when it exists', () => {
+    const mount = createMount();
+    mount.clientWidth = 412;
+
+    const diff = new DiffEditorView(mount as unknown as HTMLElement, {
+      originalText: 'line1\nline2\nline3',
+      modifiedText: 'line1\nline2_mod\nline3\nline4'
+    });
+    expect(diff.isSideBySide()).toBe(false);
+
+    const inlineEditor = (diff as unknown as { inlineEditor: EditorView | null }).inlineEditor;
+    expect(inlineEditor).not.toBeNull();
+    const inlineElement = inlineEditor!.scrollbar.element;
+    expect(inlineElement.parentNode).not.toBeNull();
+
+    diff.dispose();
+    expect(inlineElement.parentNode).toBeNull();
+    expect(() => diff.dispose()).not.toThrow();
+  });
+
+  it('dispose() clears pane scrollbar hide timers and listeners', () => {
+    vi.useFakeTimers();
+    try {
+      const mount = createMount();
+      mount.clientWidth = 960;
+      const lines = Array.from({ length: 120 }, (_, i) => `const v_${i} = ${i};`).join('\n');
+
+      const diff = new DiffEditorView(mount as unknown as HTMLElement, {
+        originalText: lines,
+        modifiedText: lines
+      });
+
+      const orig = diff.originalEditor;
+      const sc = orig.scrollContainer as unknown as MockElement;
+      sc.scrollHeight = 1000;
+      orig.layout();
+
+      // Native scroll reveals the original pane scrollbar and schedules its auto-hide timer.
+      sc.scrollTop = 200;
+      sc.dispatchEvent({ type: 'scroll' });
+      expect(orig.scrollbar.verticalTrack.classList.contains('visible')).toBe(true);
+
+      diff.dispose();
+      expect(orig.scrollbar.element.parentNode).toBeNull();
+
+      // The pending hide timer was cleared: advancing time must not fade the track out.
+      vi.advanceTimersByTime(5000);
+      expect(orig.scrollbar.verticalTrack.classList.contains('visible')).toBe(true);
+
+      // Slider listeners are gone: pressing/dragging the slider cannot scroll the container.
+      const slider = orig.scrollbar.verticalSlider as any;
+      slider.dispatchEvent(pointerEvent('pointerdown', { pointerId: 3, clientY: 0 }));
+      slider.dispatchEvent(pointerEvent('pointermove', { pointerId: 3, clientY: 100 }));
+      expect(sc.scrollTop).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

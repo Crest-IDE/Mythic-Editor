@@ -488,6 +488,9 @@ export class DiffEditorView {
     this.originalEditor.disposeDecorations(DIFF_OWNER);
     this.modifiedEditor.disposeDecorations(DIFF_OWNER);
     this.inlineEditor?.disposeDecorations(DIFF_OWNER);
+    this.originalEditor.dispose();
+    this.modifiedEditor.dispose();
+    this.inlineEditor?.dispose();
     if (this.rootElement.parentNode === this.mountElement) {
       this.mountElement.removeChild(this.rootElement);
     }
