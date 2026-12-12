@@ -18,6 +18,7 @@ import {
 } from '../core/model';
 import { SearchParams, USUAL_WORD_SEPARATORS, findMatches } from '../core/find/TextModelSearch';
 import { FontMetrics, IFontMetrics } from './FontMetrics';
+import { getEditorSettingDefault, resolveSuggestOptions, wrappingIndentFromSetting } from './EditorSettings';
 import { Viewport } from './Viewport';
 import { RenderedLinesCollection, ILineToken, ILineTokensProvider, IViewLineDataProvider } from './RenderedLinesCollection';
 import type { ITreeSitterEdit } from '../syntax/TreeSitterHighlighter';
@@ -125,12 +126,13 @@ export class EditorView implements IEditorTouchHost {
   private maxLineWidth: number = 0;
   private editStack: EditStack = new EditStack();
   private languageId: string = 'plaintext';
-  private matchBrackets: 'always' | 'near' | 'never' | boolean = 'always';
+  private matchBrackets: 'always' | 'near' | 'never' | boolean =
+    getEditorSettingDefault<'always' | 'near' | 'never'>('editor.matchBrackets');
   private tabSize: number = 4;
   private indentSize: number = 4;
   private offSide: boolean = false;
   private wordWrap: WordWrapMode = 'off';
-  private wordWrapColumn: number = 80;
+  private wordWrapColumn: number = getEditorSettingDefault<number>('editor.wordWrapColumn');
   private wrappingIndent: WrappingIndent = WrappingIndent.Same;
   private wordBreak: WordBreakMode = 'normal';
   private projections: (ModelLineProjection | null | undefined)[] = [];
@@ -142,6 +144,7 @@ export class EditorView implements IEditorTouchHost {
   private backgroundWrapCursor: number = 1;
   private hasPendingBackgroundWraps: boolean = false;
   private scrollRafId: number | null = null;
+  private resolvedSuggestOptions: ISuggestOptions | null = null;
   private occurrenceCacheKey: string | null = null;
   private occurrenceCacheBuffer: ITextBuffer | null = null;
   private occurrenceLastSeenVersion: number | null = null;
@@ -173,12 +176,16 @@ export class EditorView implements IEditorTouchHost {
   constructor(targetElement: HTMLElement, buffer: ITextBuffer, options: IEditorOptions = {}) {
     this.buffer = buffer;
     this.options = options;
-    this.wordWrap = options.wordWrap ?? 'off';
-    this.wordWrapColumn = options.wordWrapColumn ?? 80;
-    this.wrappingIndent = options.wrappingIndent ?? WrappingIndent.Same;
-    this.wordBreak = options.wordBreak ?? 'normal';
-    this.foldingEnabled = options.folding ?? true;
-    this.lineNumbers = options.lineNumbers ?? 'on';
+    this.wordWrap = options.wordWrap ?? getEditorSettingDefault<WordWrapMode>('editor.wordWrap');
+    this.wordWrapColumn = options.wordWrapColumn ?? getEditorSettingDefault<number>('editor.wordWrapColumn');
+    this.wrappingIndent =
+      typeof options.wrappingIndent === 'string'
+        ? wrappingIndentFromSetting(options.wrappingIndent)
+        : options.wrappingIndent ??
+          wrappingIndentFromSetting(getEditorSettingDefault<string>('editor.wrappingIndent'));
+    this.wordBreak = options.wordBreak ?? getEditorSettingDefault<WordBreakMode>('editor.wordBreak');
+    this.foldingEnabled = options.folding ?? getEditorSettingDefault<boolean>('editor.folding');
+    this.lineNumbers = options.lineNumbers ?? getEditorSettingDefault<LineNumbersMode>('editor.lineNumbers');
 
     const registry = LanguageConfigurationRegistry.getInstance();
     if (options.filename) {
@@ -189,8 +196,8 @@ export class EditorView implements IEditorTouchHost {
 
     // 1. Measure Font
     this.metrics = FontMetrics.measure(
-      options.fontFamily ?? 'ui-monospace, SFMono-Regular, Menlo, monospace',
-      options.fontSize ?? 14,
+      options.fontFamily ?? getEditorSettingDefault<string>('editor.fontFamily'),
+      options.fontSize ?? getEditorSettingDefault<number>('editor.fontSize'),
       options.lineHeight
     );
 
@@ -228,7 +235,10 @@ export class EditorView implements IEditorTouchHost {
     this.bindTokensProviderAsyncUpdate(initialTokensProvider ?? null);
     this.cursor = new ViewCursor(this.viewport);
     this.selectionOverlay = new ViewSelection(this.viewport);
-    this.lineHighlight = new ViewCurrentLineHighlight(this.viewport, options.renderLineHighlight ?? 'all');
+    this.lineHighlight = new ViewCurrentLineHighlight(
+      this.viewport,
+      options.renderLineHighlight ?? getEditorSettingDefault<LineHighlightMode>('editor.renderLineHighlight')
+    );
     this.bracketMatch = new ViewBracketMatch(this.viewport);
     this.indentGuides = new ViewIndentGuides(this.viewport, options.guides);
     this.viewDecorations = new ViewDecorations(this.viewport);
@@ -314,7 +324,12 @@ export class EditorView implements IEditorTouchHost {
         getSelection: () => this.selection,
         getLanguageId: () => this.languageId,
         hasFocus: () => this.isFocused,
-        getOptions: () => this.options.suggest ?? {},
+        getOptions: () => {
+          if (!this.resolvedSuggestOptions) {
+            this.resolvedSuggestOptions = resolveSuggestOptions(this.options.suggest);
+          }
+          return this.resolvedSuggestOptions;
+        },
         getWordAtPosition: (pos) => this.getWordAtPosition(pos),
         getTokensProvider: () => this.linesCollection.getTokensProvider(),
         getScrolledVisiblePosition: (pos) => this.getScrolledVisiblePosition(pos),
@@ -2364,6 +2379,7 @@ export class EditorView implements IEditorTouchHost {
         : this.options.suggest
     };
     if (newOptions.suggest !== undefined) {
+      this.resolvedSuggestOptions = null;
       this.suggestController.refreshOptions();
     }
     if (newOptions.renderLineHighlight !== undefined) {
@@ -2379,7 +2395,10 @@ export class EditorView implements IEditorTouchHost {
       this.wordWrapColumn = newOptions.wordWrapColumn;
     }
     if (newOptions.wrappingIndent !== undefined) {
-      this.wrappingIndent = newOptions.wrappingIndent;
+      this.wrappingIndent =
+        typeof newOptions.wrappingIndent === 'string'
+          ? wrappingIndentFromSetting(newOptions.wrappingIndent)
+          : newOptions.wrappingIndent;
     }
     if (newOptions.wordBreak !== undefined) {
       this.wordBreak = newOptions.wordBreak;
@@ -2421,8 +2440,8 @@ export class EditorView implements IEditorTouchHost {
     }
     if (newOptions.fontFamily || newOptions.fontSize || newOptions.lineHeight) {
       this.metrics = FontMetrics.measure(
-        this.options.fontFamily ?? 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        this.options.fontSize ?? 14,
+        this.options.fontFamily ?? getEditorSettingDefault<string>('editor.fontFamily'),
+        this.options.fontSize ?? getEditorSettingDefault<number>('editor.fontSize'),
         this.options.lineHeight
       );
       this.viewport.lineHeight = this.metrics.lineHeight;
@@ -2876,7 +2895,8 @@ export class EditorView implements IEditorTouchHost {
   private resolveIndentationOptions(): void {
     const registry = LanguageConfigurationRegistry.getInstance();
     const langConfig = registry.getLanguageConfiguration(this.languageId);
-    const defaultTabSize = this.options.tabSize ?? langConfig.indentation?.tabSize ?? 4;
+    const defaultTabSize =
+      this.options.tabSize ?? langConfig.indentation?.tabSize ?? getEditorSettingDefault<number>('editor.tabSize');
     this.offSide = Boolean(langConfig.foldingRules?.offSide);
     this.foldingMarkers = langConfig.foldingRules?.markers;
 

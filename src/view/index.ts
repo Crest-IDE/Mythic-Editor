@@ -23,5 +23,6 @@ export * from './FindController';
 export * from './ViewFindWidget';
 export * from './ScrollbarState';
 export * from './ViewScrollbar';
+export * from './EditorSettings';
 export * from './EditorView';
 export * from './DiffEditorView';
