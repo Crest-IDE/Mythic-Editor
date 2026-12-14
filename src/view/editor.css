@@ -50,6 +50,12 @@
   --mythic-suggest-focus-highlight-fg: #2aaaff;
   --mythic-suggest-status-fg: rgba(204, 204, 204, 0.65);
   --mythic-suggest-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+  --mythic-suggest-focus-outline: rgba(0, 127, 212, 0.45);
+  --mythic-suggest-link-fg: #3794ff;
+  --mythic-suggest-code-bg: rgba(255, 255, 255, 0.08);
+  --mythic-symbol-method-fg: #b180d7;
+  --mythic-symbol-variable-fg: #75beff;
+  --mythic-symbol-class-fg: #ee9d28;
   --mythic-scrollbar-bg: transparent;
   --mythic-scrollbar-slider-bg: rgba(121, 121, 121, 0.4);
   --mythic-scrollbar-slider-hover-bg: rgba(100, 100, 100, 0.7);
@@ -641,7 +647,7 @@
   position: relative;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: rgba(121, 121, 121, 0.45) transparent;
+  scrollbar-color: var(--mythic-scrollbar-slider-bg, rgba(121, 121, 121, 0.4)) transparent;
 }
 
 .mythic-suggest-list::-webkit-scrollbar,
@@ -656,13 +662,13 @@
 
 .mythic-suggest-list::-webkit-scrollbar-thumb,
 .mythic-suggest-details-scroll::-webkit-scrollbar-thumb {
-  background: rgba(121, 121, 121, 0.4);
+  background: var(--mythic-scrollbar-slider-bg, rgba(121, 121, 121, 0.4));
   border-radius: 3px;
 }
 
 .mythic-suggest-list::-webkit-scrollbar-thumb:hover,
 .mythic-suggest-details-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(121, 121, 121, 0.65);
+  background: var(--mythic-scrollbar-slider-hover-bg, rgba(121, 121, 121, 0.65));
 }
 
 .mythic-suggest-scroll-spacer {
@@ -695,7 +701,7 @@
 .mythic-suggest-row.focused {
   background-color: var(--mythic-suggest-selected-bg);
   color: var(--mythic-suggest-selected-fg);
-  outline: 1px solid rgba(0, 127, 212, 0.45);
+  outline: 1px solid var(--mythic-suggest-focus-outline, rgba(0, 127, 212, 0.45));
   outline-offset: -1px;
 }
 
@@ -747,7 +753,7 @@
 .mythic-suggest-colorspan {
   width: 11px;
   height: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  border: 1px solid var(--mythic-suggest-border, rgba(255, 255, 255, 0.25));
   border-radius: 2px;
   box-sizing: border-box;
   display: inline-block;
@@ -1002,7 +1008,7 @@
   overflow-x: hidden;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: rgba(121, 121, 121, 0.45) transparent;
+  scrollbar-color: var(--mythic-scrollbar-slider-bg, rgba(121, 121, 121, 0.4)) transparent;
 }
 
 .mythic-suggest-details-header {
@@ -1021,7 +1027,7 @@
 }
 
 .mythic-suggest-details.detail-and-doc .mythic-suggest-details-type {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--mythic-suggest-border, rgba(255, 255, 255, 0.08));
   padding-bottom: 6px;
 }
 
@@ -1045,7 +1051,7 @@
 
 .mythic-suggest-details-close:hover {
   opacity: 1;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--mythic-suggest-hover-bg, rgba(255, 255, 255, 0.1));
 }
 
 .mythic-suggest-details-docs {
@@ -1075,7 +1081,7 @@
 .mythic-suggest-details-docs.markdown-docs code {
   font-family: var(--mythic-suggest-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 0.92em;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--mythic-suggest-code-bg, rgba(255, 255, 255, 0.08));
   border-radius: 3px;
   padding: 0 4px;
 }
@@ -1083,8 +1089,8 @@
 .mythic-suggest-details-docs.markdown-docs pre.mythic-suggest-md-codeblock {
   margin: 6px 0;
   padding: 6px 8px;
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mythic-suggest-code-bg, rgba(0, 0, 0, 0.28));
+  border: 1px solid var(--mythic-suggest-border, rgba(255, 255, 255, 0.08));
   border-radius: 3px;
   overflow-x: auto;
 }
@@ -1101,7 +1107,7 @@
 }
 
 .mythic-suggest-details-docs.markdown-docs a {
-  color: #3794ff;
+  color: var(--mythic-suggest-link-fg, #3794ff);
   text-decoration: none;
 }
 
